@@ -48,6 +48,32 @@ class SubscriptionError(ValueError):
     """A user-actionable refusal that must not fall back to paid API access."""
 
 
+def subscription_reasoning_config(model: dict) -> dict:
+    """Translate account-advertised effort levels into the engine catalog."""
+    levels = []
+    advertised = model.get("supported_reasoning_levels")
+    for entry in advertised if isinstance(advertised, list) else []:
+        effort = entry.get("effort") if isinstance(entry, dict) else entry
+        if isinstance(effort, str) and effort.strip() and effort not in levels:
+            levels.append(effort)
+    default = model.get("default_reasoning_level")
+    return {"supported": bool(levels), "levels": levels,
+            "default": default if default in levels else None}
+
+
+def validate_subscription_reasoning(model: dict, effort: str | None) -> str | None:
+    """Preserve the requested provider level exactly, rejecting unsupported choices."""
+    if effort is None:
+        return None
+    levels = model.get("reasoning_effort", {}).get("levels", [])
+    if effort not in levels:
+        raise SubscriptionError(
+            f"ChatGPT model {model.get('model_id')} does not advertise reasoning_effort "
+            f"{effort!r}. Supported levels: {levels}. Refresh the account's model list."
+        )
+    return effort
+
+
 def subscriptions_allowed(settings: Any) -> bool:
     """Require operator opt-in and a personal execution context."""
     return bool(getattr(settings, "PERSONAL_SUBSCRIPTIONS_ENABLED", False)) and not personal_usage_blocked.get()
@@ -258,6 +284,7 @@ class PersonalSubscription:
             if not isinstance(model, str) or not model or item.get("visibility") != "list":
                 continue
             key = MODEL_PREFIX + model
+            reasoning = subscription_reasoning_config(item)
             window = item.get("context_window")
             window = window if type(window) is int and window > 0 else None
             token_limits = {
@@ -272,11 +299,12 @@ class PersonalSubscription:
             result[key] = {
                 "model_id": model, "name": f"{item.get('display_name') or model} (ChatGPT subscription)",
                 "description": "Personal ChatGPT plan; account usage limits apply.", "enabled": True,
-                "capabilities": ["text", "streaming"],
+                "capabilities": ["text", "streaming"] + (["reasoning"] if reasoning["supported"] else []),
+                "reasoning_effort": reasoning,
                 "provider_capabilities": {"text": True, "streaming": True, "json_object": False,
                                           "json_schema": False, "tool_calling": False, "logprobs": False,
                                           "vision_input": False},
-                "supported_parameters": [], "pricing": {
+                "supported_parameters": ["reasoning_effort"] if reasoning["supported"] else [], "pricing": {
                     "input_per_million": 0, "output_per_million": 0,
                     "cached_input_per_million": 0, "cache_write_per_million": 0,
                 },
@@ -414,6 +442,9 @@ class PersonalSubscription:
             if item.get("visibility") != "list" or not isinstance(item.get("slug"), str):
                 continue
             entry = {key: item.get(key) for key in ("slug", "display_name", "visibility")}
+            reasoning = subscription_reasoning_config(item)
+            entry["supported_reasoning_levels"] = reasoning["levels"]
+            entry["default_reasoning_level"] = reasoning["default"]
             for key in ("context_window", "max_context_window"):
                 value = item.get(key)
                 entry[key] = value if type(value) is int and value > 0 else None

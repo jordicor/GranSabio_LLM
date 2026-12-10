@@ -3506,7 +3506,10 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
         adjusted_thinking_budget = thinking_budget_tokens
 
         # Fetch model-specific reasoning / thinking metadata once
-        reasoning_config = self._get_reasoning_config(model_info.get("model_id", model_name))
+        reasoning_config = (
+            model_info.get("reasoning_effort", {}) if provider == "chatgpt"
+            else self._get_reasoning_config(model_info.get("model_id", model_name))
+        )
         thinking_details = self._get_thinking_budget_details(model_info.get("model_id", ""))
         is_reasoning_model = (
             "reasoning" in capabilities
@@ -3516,7 +3519,7 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
         thinking_uses_named_levels = self._thinking_uses_named_levels(thinking_details)
         adaptive_effort_config = self._reasoning_uses_adaptive_effort(reasoning_config)
 
-        if is_reasoning_model:
+        if is_reasoning_model and provider != "chatgpt":
             if provider == "openai":
                 if adjusted_thinking_budget is not None:
                     if adjusted_reasoning_effort is None:
@@ -3614,10 +3617,20 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
                 "parameter_name": thinking_details.get("parameter_name"),
             }
 
-        adjusted_reasoning_effort, reasoning_effort_validation = self._coerce_reasoning_effort_to_supported_level(
-            adjusted_reasoning_effort,
-            effective_reasoning_config,
-        )
+        if provider == "chatgpt":
+            from personal_subscription import validate_subscription_reasoning
+
+            adjusted_reasoning_effort = validate_subscription_reasoning(model_info, reasoning_effort)
+            reasoning_effort_validation = {
+                "requested": reasoning_effort, "adjusted": adjusted_reasoning_effort,
+                "supported_levels": reasoning_config.get("levels", []),
+                "was_adjusted": False, "reason": None,
+            }
+        else:
+            adjusted_reasoning_effort, reasoning_effort_validation = self._coerce_reasoning_effort_to_supported_level(
+                adjusted_reasoning_effort,
+                effective_reasoning_config,
+            )
 
         reasoning_timeout = self._calculate_reasoning_timeout(
             model_info, adjusted_reasoning_effort, adjusted_thinking_budget
@@ -4075,6 +4088,7 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
                     "capabilities": model_data.get("capabilities", []),
                     "pricing": model_data.get("pricing", {}),
                     "billing_mode": model_data.get("billing_mode", "api"),
+                    "reasoning_effort": model_data.get("reasoning_effort", {}),
                 }
                 if provider == "chatgpt":
                     model_entry.update(self.get_subscription_capacity_metadata(model_name))

@@ -230,51 +230,6 @@ def mock_grounding_result_failed(budget_results_failed):
 
 
 # =============================================================================
-# Tests for get_effective_order
-# =============================================================================
-
-class TestEffectiveOrderIntegration:
-    """Tests for order calculation in integration context."""
-
-    def test_warn_auto_order_is_999(self, grounding_config_warn):
-        """
-        Given: Config with on_flag='warn'
-        When: get_effective_order is called
-        Then: Returns 999 (runs after semantic QA)
-        """
-        assert get_effective_order(grounding_config_warn) == 999
-
-    def test_deal_breaker_auto_order_is_0(self, grounding_config_deal_breaker):
-        """
-        Given: Config with on_flag='deal_breaker'
-        When: get_effective_order is called
-        Then: Returns 0 (fail-fast, runs first)
-        """
-        assert get_effective_order(grounding_config_deal_breaker) == 0
-
-    def test_regenerate_auto_order_is_0(self, grounding_config_regenerate):
-        """
-        Given: Config with on_flag='regenerate'
-        When: get_effective_order is called
-        Then: Returns 0 (fail-fast, runs first)
-        """
-        assert get_effective_order(grounding_config_regenerate) == 0
-
-    def test_explicit_order_overrides_auto(self):
-        """
-        Given: Config with explicit order=5
-        When: get_effective_order is called
-        Then: Returns 5, ignoring auto-calculation
-        """
-        config = EvidenceGroundingConfig(
-            enabled=True,
-            on_flag="deal_breaker",  # Would auto to 0
-            order=5,  # Explicit override
-        )
-        assert get_effective_order(config) == 5
-
-
-# =============================================================================
 # Tests for Evidence Grounding as Special QA Layer
 # =============================================================================
 
@@ -514,15 +469,6 @@ class TestGroundingRegeneration:
         # Verify it triggers iteration stop
         assert "qa_results" in results
         assert results["summary"]["has_deal_breakers"] is True
-
-    @pytest.mark.asyncio
-    async def test_regenerate_order_is_zero(self, grounding_config_regenerate):
-        """
-        Given: Config with on_flag='regenerate'
-        When: Order is calculated
-        Then: Order is 0 (fail-fast)
-        """
-        assert get_effective_order(grounding_config_regenerate) == 0
 
 
 # =============================================================================

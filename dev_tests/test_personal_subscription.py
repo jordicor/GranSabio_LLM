@@ -101,6 +101,30 @@ async def test_oauth_uses_issued_client_pkce_validates_identity_and_catalog(subs
         await subscription.finish_login(params, state)
 
 
+async def test_model_refresh_preserves_account_reasoning_levels(subscription, monkeypatch):
+    activate(subscription)
+    models = [
+        {"slug": "gpt-test", "visibility": "list", "default_reasoning_level": "high",
+         "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"},
+                                        {"effort": "max"}, {"effort": "ultra"}]},
+        {"slug": "second", "visibility": "list", "default_reasoning_level": "medium",
+         "supported_reasoning_levels": [{"effort": "high"}]},
+        {"slug": "legacy", "visibility": "list"},
+    ]
+    monkeypatch.setattr(ps, "httpx", SimpleNamespace(HTTPError=httpx.HTTPError,
+        AsyncClient=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"models": models})), **kw)))
+    await subscription.refresh_models()
+    saved = ps.PersonalSubscription(subscription.store)
+    catalog = saved.catalog()
+    assert catalog["chatgpt/gpt-test"]["reasoning_effort"] == {
+        "supported": True, "levels": ["low", "high", "max", "ultra"], "default": "high",
+    }
+    assert catalog["chatgpt/second"]["reasoning_effort"]["levels"] == ["high"]
+    assert catalog["chatgpt/second"]["reasoning_effort"]["default"] is None
+    assert catalog["chatgpt/legacy"]["reasoning_effort"]["supported"] is False
+
+
 @pytest.mark.parametrize("claims,tokens", [
     ({"nonce": "wrong"}, {}), ({"aud": "oaiapp_other"}, {}),
     ({"iss": "https://example.invalid"}, {}), ({"exp": int(time.time()) - 100}, {}),

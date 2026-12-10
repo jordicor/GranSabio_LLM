@@ -503,7 +503,7 @@ async def test_regeneration_stream_invalid_json_is_visible_but_never_accepted(
 
     assert result.approved is False
     assert result.final_content == ""
-    assert "failed validation" in (result.error or "")
+    assert result.error == "gran_sabio_regeneration_failed"
     _assert_labelled_drafts(callback, layer="content_regeneration")
     assert _drafted_text(callback) == invalid
     assert _events_with_status(callback, ContentStatus.ACCEPTED) == []

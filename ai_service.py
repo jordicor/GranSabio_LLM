@@ -3656,6 +3656,7 @@ class AIService:
                     shared_context=shared_context, request_timeout=request_timeout,
                     usage_callback=usage_callback, usage_extra=extra_payload,
                     attempt=generation_attempt,
+                    reasoning_effort=adjusted_reasoning_effort,
                 )) as provider_stream:
                     async for chunk in provider_stream:
                         chunks.append(str(chunk))
@@ -4784,6 +4785,7 @@ class AIService:
                 prompt=user_prompt,
                 model=audit_model,
                 temperature=routed_temperature,
+                reasoning_effort=audit_route.params.get("reasoning_effort"),
                 max_tokens=int(max_tokens),
                 system_prompt=system_prompt,
                 json_output=True,
@@ -11979,6 +11981,7 @@ class AIService:
                     json_output=json_output, json_schema=json_schema, shared_context=shared_context,
                     request_timeout=request_timeout, usage_callback=usage_callback, usage_extra=extra_payload,
                     attempt=attempt,
+                    reasoning_effort=adjusted_reasoning_effort,
                 )) as provider_stream:
                     async for chunk in provider_stream:
                         yield chunk
@@ -13618,6 +13621,7 @@ class AIService:
         usage_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         usage_extra: Optional[Dict[str, Any]] = None,
         attempt: int = 1,
+        reasoning_effort: Optional[str] = None,
     ):
         """Use the personal grant with ordinary usage and JSON validation contracts."""
         from personal_subscription import MODEL_PREFIX, SubscriptionError
@@ -13632,6 +13636,7 @@ class AIService:
                 config, model_id=model_id, prompt=prompt, instructions=system_prompt,
                 shared_context=shared_context, json_output=json_output, json_schema=json_schema,
                 request_timeout=request_timeout,
+                reasoning_effort=reasoning_effort,
             ):
                 if event.type == "response.output_text.delta":
                     delta = str(event.delta or "")
@@ -15226,6 +15231,9 @@ class AIService:
                 raise ValueError("Embedding response contains missing, nonfinite, or incompatible vectors.")
             return vectors
         except Exception as exc:
+            refusal = find_terminal_refusal(exc)
+            if refusal is not None:
+                raise refusal
             await self._record_provider_health_failure(classify_provider_exception(
                 exc, provider=provider, model_id=model, operation="embeddings"))
             raise

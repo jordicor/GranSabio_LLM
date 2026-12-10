@@ -282,6 +282,13 @@ def _apply_request_model_routing(request: ContentRequest, request_fields_set: se
     generator_route = resolve_call("generation.main", request=request)
     request.generator_model = generator_route.model
     _apply_resolution_params(request, request_fields_set, generator_route)
+    if request.generator_model.startswith(("chatgpt/", "chatgpt::")):
+        from personal_subscription import validate_subscription_reasoning
+
+        try:
+            validate_subscription_reasoning(config.get_model_info(request.generator_model), request.reasoning_effort)
+        except ValueError as exc:
+            raise LLMRoutingError(str(exc)) from exc
 
     qa_required = _request_requires_qa(request)
     if "qa_models" not in request_fields_set:
@@ -289,6 +296,19 @@ def _apply_request_model_routing(request: ContentRequest, request_fields_set: se
         if qa_required:
             qa_route = resolve_call_models("qa.evaluate_layer", request=request)
             request.qa_models = [_qa_model_config_from_route(entry) for entry in qa_route.models]
+    elif qa_required and any(
+        (item if isinstance(item, str) else item.model).startswith(("chatgpt/", "chatgpt::"))
+        for item in request.qa_models
+    ):
+        qa_route = resolve_call_models("qa.evaluate_layer", request=request)
+        for index, (original, entry) in enumerate(zip(request.qa_models, qa_route.models)):
+            if entry["model"].startswith(("chatgpt/", "chatgpt::")):
+                if "reasoning_effort" not in getattr(original, "model_fields_set", set()):
+                    effort = (entry.get("params") or {}).get("reasoning_effort")
+                    if isinstance(original, str):
+                        request.qa_models[index] = QAModelConfig(model=original, reasoning_effort=effort)
+                    else:
+                        request.qa_models[index] = original.model_copy(update={"reasoning_effort": effort})
 
     if "gran_sabio_model" not in request_fields_set and (qa_required or request.gran_sabio_fallback):
         request.gran_sabio_model = resolve_call("gransabio.review", request=request).model

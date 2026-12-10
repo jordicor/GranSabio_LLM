@@ -924,35 +924,6 @@ class TestArbiterIntegration:
 
 
 # =============================================================================
-# PHASE 4 TESTS: History Injection (stubs for future implementation)
-# =============================================================================
-
-
-class TestHistoryInjection:
-    """Tests for history injection - to be implemented in Phase 4."""
-
-    @pytest.mark.skip(reason="Phase 4 - not yet implemented")
-    async def test_layer_uses_arbiter_for_conflicts(self):
-        """Layer processing should use Arbiter for conflicts."""
-        pass
-
-    @pytest.mark.skip(reason="Phase 4 - not yet implemented")
-    async def test_history_passed_to_subsequent_rounds(self):
-        """Edit history should be passed to subsequent rounds."""
-        pass
-
-    @pytest.mark.skip(reason="Phase 4 - not yet implemented")
-    async def test_history_cleared_between_layers(self):
-        """Edit history should be cleared when moving to new layer."""
-        pass
-
-    @pytest.mark.skip(reason="Phase 4 - not yet implemented")
-    async def test_qa_receives_history_in_prompt(self):
-        """QA evaluators should receive history in their prompts."""
-        pass
-
-
-# =============================================================================
 # CONFIG TESTS
 # =============================================================================
 

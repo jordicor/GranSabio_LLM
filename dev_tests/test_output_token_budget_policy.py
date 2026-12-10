@@ -1,5 +1,6 @@
 import ast
 import inspect
+import os
 import subprocess
 from pathlib import Path
 
@@ -130,6 +131,7 @@ def _repository_python_sources(root: Path) -> list[Path]:
         ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"],
         check=True,
         capture_output=True,
+        env=os.environ.copy(),
     )
     paths = [root / name for name in listing.stdout.decode("utf-8").split("\0") if name]
     # --cached still lists tracked files deleted from the working tree.

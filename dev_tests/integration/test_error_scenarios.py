@@ -318,25 +318,18 @@ class TestAPIErrorResponses:
 class TestEdgeCases:
     """Tests for edge cases and boundary conditions."""
 
-    def test_generate_max_project_id_length(self, base_test_client, valid_generation_request):
-        """
-        Given: project_id at max length (128 chars)
-        When: POST /generate
-        Then: Request succeeds
-        """
+    def test_generate_project_id_length_limit(self, base_test_client, valid_generation_request):
+        """Accept a 128-character ID and identify the field when a longer ID is rejected."""
         valid_generation_request["project_id"] = "a" * 128
         response = base_test_client.post("/generate", json=valid_generation_request)
         assert response.status_code == 200
 
-    def test_generate_project_id_too_long(self, base_test_client, valid_generation_request):
-        """
-        Given: project_id exceeds max length
-        When: POST /generate
-        Then: Returns 400
-        """
-        valid_generation_request["project_id"] = "a" * 129
+        valid_generation_request["project_id"] += "a"
         response = base_test_client.post("/generate", json=valid_generation_request)
-        assert response.status_code == 400
+        assert response.status_code == 422
+        error = response.json()["detail"][0]
+        assert error["loc"] == ["body", "project_id"]
+        assert error["type"] == "string_too_long"
 
     def test_stop_same_session_twice(self, base_test_client, valid_generation_request):
         """

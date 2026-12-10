@@ -232,6 +232,22 @@ def merge_routing_documents(
     """Merge default routing, request overlay, and legacy request fields."""
 
     merged = deepcopy(dict(default_routing))
+    # Remove reasoning defaults belonging to API models before applying personal
+    # model overrides. Request-level and per-call choices are merged afterwards.
+    requested_global = (request_routing or {}).get("global") or {}
+    if not isinstance(requested_global, Mapping):
+        raise LLMRoutingError("LLM routing 'global' must be an object.")
+    if request_routing:
+        _validate_known_call_ids(request_routing)
+    global_model = (request_routing or {}).get("global_override") or requested_global.get("model")
+    for call_id, call in merged.get("calls", {}).items():
+        requested_call = ((request_routing or {}).get("calls") or {}).get(call_id, {})
+        requested_call = requested_call if isinstance(requested_call, Mapping) else {}
+        legacy_call = ((legacy_overlay or {}).get("calls") or {}).get(call_id, {})
+        model = legacy_call.get("model") or requested_call.get("model") or global_model
+        if str(model or "").startswith(("chatgpt/", "chatgpt::")):
+            for key in ("reasoning_effort", "thinking_budget_tokens"):
+                call.get("params", {}).pop(key, None)
     if request_routing:
         global_model = request_routing.get("global_override")
         global_cfg = request_routing.get("global")
@@ -299,18 +315,41 @@ def build_legacy_request_overlay(request: Any, fields_set: Optional[set[str]] = 
             calls["generation.json_retry"] = {"model": str(generator_model)}
             calls["long_text.section_draft"] = {"model": str(generator_model)}
             calls["long_text.section_tools"] = {"model": str(generator_model)}
+            if str(generator_model).startswith(("chatgpt/", "chatgpt::")) and "reasoning_effort" in explicit:
+                requested_calls = (getattr(request, "llm_routing", None) or {}).get("calls", {})
+                if not isinstance(requested_calls, Mapping):
+                    raise LLMRoutingError("llm_routing.calls must be an object keyed by registered call id.")
+                for call_id, entry in calls.items():
+                    requested_call = requested_calls.get(call_id, {}) or {}
+                    if not isinstance(requested_call, Mapping):
+                        raise LLMRoutingError(f"LLM routing call '{call_id}' must be an object.")
+                    call_params = requested_call.get("params") or {}
+                    if not isinstance(call_params, Mapping):
+                        raise LLMRoutingError(f"LLM routing 'params' for '{call_id}' must be an object.")
+                    entry["params"] = {"reasoning_effort": call_params.get(
+                        "reasoning_effort", getattr(request, "reasoning_effort", None),
+                    )}
 
     if "qa_models" in explicit:
         qa_models = getattr(request, "qa_models", None) or []
         entries: List[Dict[str, Any]] = []
         for item in qa_models:
+            original_fields = getattr(item, "model_fields_set", set())
+            model_name = item if isinstance(item, str) else getattr(item, "model", "")
+            if model_name.startswith(("chatgpt/", "chatgpt::")):
+                from models import normalize_qa_models_config
+
+                item = normalize_qa_models_config(
+                    [item], getattr(request, "qa_global_config", None),
+                    getattr(request, "qa_models_config", None),
+                )[0]
             if isinstance(item, str):
                 entries.append(_model_entry(item))
             elif hasattr(item, "model"):
                 params = {
                     key: getattr(item, key)
                     for key in ("max_tokens", "reasoning_effort", "thinking_budget_tokens", "temperature")
-                    if getattr(item, key, None) is not None
+                    if getattr(item, key, None) is not None or key in original_fields
                 }
                 entries.append(
                     _model_entry(
@@ -623,7 +662,16 @@ def _sanitize_params(
     unsupported_policy = str(policy.get("unsupported_optional_params") or "warn_and_drop")
     for key, value in (params or {}).items():
         if value is None:
+            if key == "reasoning_effort" and model_info.get("provider") == "chatgpt":
+                clean[key] = None
             continue
+        if key == "reasoning_effort" and model_info.get("provider") == "chatgpt":
+            from personal_subscription import validate_subscription_reasoning
+
+            try:
+                validate_subscription_reasoning(dict(model_info), value)
+            except ValueError as exc:
+                raise LLMRoutingError(str(exc)) from exc
         if key in _SOFT_PARAMS and not _param_supported(model_info, key):
             message = (
                 f"LLM routing param '{key}' for '{call_id}' is not supported by '{model}' "

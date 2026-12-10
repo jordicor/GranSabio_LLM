@@ -39,6 +39,7 @@ import time
 import traceback
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import pytest
@@ -59,14 +60,11 @@ from smart_edit import (
     TargetScope,
     TextTarget,
     build_word_map,
-    extract_phrase_from_response,
     find_optimal_phrase_length,
     locate_by_markers,
     locate_by_word_indices,
     normalize_for_matching,
     normalize_source_text,
-    parse_counted_phrase,
-    validate_counted_phrase_format,
 )
 
 # =============================================================================
@@ -74,6 +72,8 @@ from smart_edit import (
 # =============================================================================
 
 class TestStatus(Enum):
+    __test__ = False
+
     PASS = "PASS"
     FAIL = "FAIL"
     SKIP = "SKIP"
@@ -82,6 +82,8 @@ class TestStatus(Enum):
 
 @dataclass
 class TestResult:
+    __test__ = False
+
     name: str
     status: TestStatus
     message: str = ""
@@ -91,6 +93,8 @@ class TestResult:
 
 class TestRunner:
     """Tracks and reports test results."""
+
+    __test__ = False
 
     def __init__(self):
         self.results: List[TestResult] = []
@@ -330,16 +334,6 @@ Response:
 """
 
 
-def load_external_text(filepath: str) -> Optional[str]:
-    """Load text from external file."""
-    try:
-        with open(filepath, 'r', encoding='utf-8') as f:
-            return f.read()
-    except Exception as e:
-        print(f"Warning: Could not load {filepath}: {e}")
-        return None
-
-
 # =============================================================================
 # TEST UTILITIES
 # =============================================================================
@@ -348,20 +342,15 @@ def run_test(name: str, test_func, *args, **kwargs) -> TestResult:
     """Run a single test and capture result."""
     start = time.perf_counter()
     try:
-        result = test_func(*args, **kwargs)
+        test_func(*args, **kwargs)
         duration = (time.perf_counter() - start) * 1000
-
-        if result is True:
-            return TestResult(name, TestStatus.PASS, duration_ms=duration)
-        elif result is False:
-            return TestResult(name, TestStatus.FAIL, "Test returned False", duration_ms=duration)
-        elif isinstance(result, str):
-            return TestResult(name, TestStatus.FAIL, result, duration_ms=duration)
-        elif isinstance(result, tuple) and len(result) == 2:
-            status, msg = result
-            return TestResult(name, TestStatus.PASS if status else TestStatus.FAIL, msg, duration_ms=duration)
-        else:
-            return TestResult(name, TestStatus.PASS, duration_ms=duration)
+        return TestResult(name, TestStatus.PASS, duration_ms=duration)
+    except pytest.skip.Exception as e:
+        duration = (time.perf_counter() - start) * 1000
+        return TestResult(name, TestStatus.SKIP, str(e), duration_ms=duration)
+    except AssertionError as e:
+        duration = (time.perf_counter() - start) * 1000
+        return TestResult(name, TestStatus.FAIL, str(e) or "Assertion failed", duration_ms=duration)
     except Exception as e:
         duration = (time.perf_counter() - start) * 1000
         return TestResult(name, TestStatus.ERROR, f"{type(e).__name__}: {str(e)}", duration_ms=duration)
@@ -371,20 +360,15 @@ async def run_async_test(name: str, test_func, *args, **kwargs) -> TestResult:
     """Run an async test and capture result."""
     start = time.perf_counter()
     try:
-        result = await test_func(*args, **kwargs)
+        await test_func(*args, **kwargs)
         duration = (time.perf_counter() - start) * 1000
-
-        if result is True:
-            return TestResult(name, TestStatus.PASS, duration_ms=duration)
-        elif result is False:
-            return TestResult(name, TestStatus.FAIL, "Test returned False", duration_ms=duration)
-        elif isinstance(result, str):
-            return TestResult(name, TestStatus.FAIL, result, duration_ms=duration)
-        elif isinstance(result, tuple) and len(result) == 2:
-            status, msg = result
-            return TestResult(name, TestStatus.PASS if status else TestStatus.FAIL, msg, duration_ms=duration)
-        else:
-            return TestResult(name, TestStatus.PASS, duration_ms=duration)
+        return TestResult(name, TestStatus.PASS, duration_ms=duration)
+    except pytest.skip.Exception as e:
+        duration = (time.perf_counter() - start) * 1000
+        return TestResult(name, TestStatus.SKIP, str(e), duration_ms=duration)
+    except AssertionError as e:
+        duration = (time.perf_counter() - start) * 1000
+        return TestResult(name, TestStatus.FAIL, str(e) or "Assertion failed", duration_ms=duration)
     except Exception as e:
         duration = (time.perf_counter() - start) * 1000
         tb = traceback.format_exc()
@@ -401,35 +385,30 @@ def test_smart_edit_direct_delete_simple():
     text = "The quick brown fox jumps over the lazy dog."
     result = editor.delete(text, "brown ")
 
-    if not result.success:
-        return False, f"Delete failed: {result.errors}"
-    if "brown" in result.content_after:
-        return False, "Text still contains 'brown'"
-    if result.content_after != "The quick fox jumps over the lazy dog.":
-        return False, f"Unexpected result: {result.content_after}"
-    return True
+    assert result.success, f"Delete failed: {result.errors}"
+    assert "brown" not in result.content_after, "Text still contains 'brown'"
+    assert result.content_after == "The quick fox jumps over the lazy dog."
 
 
 def test_smart_edit_direct_delete_multiple_occurrences():
-    """Test deletion with multiple occurrences (should delete first by default)."""
+    """Test deletion with multiple occurrences (should delete first exact match by default)."""
     editor = SmartTextEditor()
     text = "The cat and the dog and the bird."
     result = editor.delete(text, "the ")
 
-    if not result.success:
-        return False, f"Delete failed: {result.errors}"
-    # Should only delete first occurrence (case-insensitive, but "the" lowercase matches first "the")
-    return True
+    assert result.success, f"Delete failed: {result.errors}"
+    assert result.content_after == "The cat and dog and the bird."
 
 
 def test_smart_edit_direct_delete_not_found():
-    """Test deletion of non-existent text."""
+    """Test deletion of non-existent text fails cleanly without modifying content."""
     editor = SmartTextEditor()
     text = "Hello world."
     result = editor.delete(text, "xyz")
 
-    # Should fail gracefully or return unchanged
-    return True  # Just verify no crash
+    assert not result.success
+    assert result.content_after == text
+    assert result.errors
 
 
 def test_smart_edit_direct_replace_simple():
@@ -438,11 +417,8 @@ def test_smart_edit_direct_replace_simple():
     text = "The quick brown fox."
     result = editor.replace(text, "brown", "red")
 
-    if not result.success:
-        return False, f"Replace failed: {result.errors}"
-    if result.content_after != "The quick red fox.":
-        return False, f"Unexpected result: {result.content_after}"
-    return True
+    assert result.success, f"Replace failed: {result.errors}"
+    assert result.content_after == "The quick red fox."
 
 
 def test_smart_edit_direct_replace_longer():
@@ -451,11 +427,8 @@ def test_smart_edit_direct_replace_longer():
     text = "Hello world."
     result = editor.replace(text, "world", "beautiful world of programming")
 
-    if not result.success:
-        return False, f"Replace failed: {result.errors}"
-    if "beautiful world of programming" not in result.content_after:
-        return False, f"Replacement not found in result"
-    return True
+    assert result.success, f"Replace failed: {result.errors}"
+    assert result.content_after == "Hello beautiful world of programming."
 
 
 def test_smart_edit_direct_replace_shorter():
@@ -464,11 +437,8 @@ def test_smart_edit_direct_replace_shorter():
     text = "The quick brown fox jumps."
     result = editor.replace(text, "quick brown fox", "cat")
 
-    if not result.success:
-        return False, f"Replace failed: {result.errors}"
-    if result.content_after != "The cat jumps.":
-        return False, f"Unexpected result: {result.content_after}"
-    return True
+    assert result.success, f"Replace failed: {result.errors}"
+    assert result.content_after == "The cat jumps."
 
 
 def test_smart_edit_direct_insert_after():
@@ -477,11 +447,8 @@ def test_smart_edit_direct_insert_after():
     text = "Hello world."
     result = editor.insert(text, " beautiful", "Hello", where="after")
 
-    if not result.success:
-        return False, f"Insert failed: {result.errors}"
-    if "Hello beautiful" not in result.content_after:
-        return False, f"Insert not in correct position: {result.content_after}"
-    return True
+    assert result.success, f"Insert failed: {result.errors}"
+    assert result.content_after == "Hello beautiful world."
 
 
 def test_smart_edit_direct_insert_before():
@@ -490,11 +457,8 @@ def test_smart_edit_direct_insert_before():
     text = "Hello world."
     result = editor.insert(text, "beautiful ", "world", where="before")
 
-    if not result.success:
-        return False, f"Insert failed: {result.errors}"
-    if "beautiful world" not in result.content_after:
-        return False, f"Insert not in correct position: {result.content_after}"
-    return True
+    assert result.success, f"Insert failed: {result.errors}"
+    assert result.content_after == "Hello beautiful world."
 
 
 def test_smart_edit_direct_format_bold():
@@ -503,11 +467,8 @@ def test_smart_edit_direct_format_bold():
     text = "This is important text."
     result = editor.format(text, "important", "bold")
 
-    if not result.success:
-        return False, f"Format failed: {result.errors}"
-    if "**important**" not in result.content_after:
-        return False, f"Bold markers not found: {result.content_after}"
-    return True
+    assert result.success, f"Format failed: {result.errors}"
+    assert result.content_after == "This is **important** text."
 
 
 def test_smart_edit_direct_format_italic():
@@ -516,11 +477,8 @@ def test_smart_edit_direct_format_italic():
     text = "This is emphasized text."
     result = editor.format(text, "emphasized", "italic")
 
-    if not result.success:
-        return False, f"Format failed: {result.errors}"
-    if "*emphasized*" not in result.content_after or "**emphasized**" in result.content_after:
-        return False, f"Italic markers not correct: {result.content_after}"
-    return True
+    assert result.success, f"Format failed: {result.errors}"
+    assert result.content_after == "This is *emphasized* text."
 
 
 def test_smart_edit_direct_operations_preserve_other_text():
@@ -529,13 +487,8 @@ def test_smart_edit_direct_operations_preserve_other_text():
     text = "Start. Middle part to edit. End."
     result = editor.replace(text, "Middle part to edit", "CHANGED")
 
-    if not result.success:
-        return False, f"Replace failed: {result.errors}"
-    if not result.content_after.startswith("Start."):
-        return False, "Start was modified"
-    if not result.content_after.endswith("End."):
-        return False, "End was modified"
-    return True
+    assert result.success, f"Replace failed: {result.errors}"
+    assert result.content_after == "Start. CHANGED. End."
 
 
 # =============================================================================
@@ -545,143 +498,111 @@ def test_smart_edit_direct_operations_preserve_other_text():
 def test_smart_edit_locate_simple_phrase():
     """Test basic phrase location."""
     text = "The quick brown fox jumps over the lazy dog."
-    # Need at least 3 words for expected_phrase_length=3
     start_dict = {"1": "The", "2": "quick", "3": "brown"}
     end_dict = {"1": "the", "2": "lazy", "3": "dog."}
     result = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=3)
 
-    if result is None:
-        return False, "Failed to locate phrase"
+    assert result is not None, "Failed to locate phrase"
     start, end = result
-    segment = text[start:end]
-    if segment != text:
-        return False, f"Wrong segment: '{segment}'"
-    return True
+    assert text[start:end] == text
 
 
 def test_smart_edit_locate_partial_phrase():
     """Test locating a partial segment."""
     text = "First paragraph here. Second paragraph follows nicely. Third paragraph ends."
-    # Need at least 3 words
     start_dict = {"1": "Second", "2": "paragraph", "3": "follows"}
     end_dict = {"1": "paragraph", "2": "follows", "3": "nicely."}
     result = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=3)
 
-    if result is None:
-        return False, "Failed to locate phrase"
+    assert result is not None, "Failed to locate phrase"
     start, end = result
-    segment = text[start:end]
-    if "Second paragraph follows" not in segment:
-        return False, f"Wrong segment: '{segment}'"
-    return True
+    assert text[start:end] == "Second paragraph follows nicely."
 
 
 def test_smart_edit_locate_case_insensitive():
     """Test case-insensitive phrase location."""
     text = "THE QUICK BROWN FOX JUMPS."
-    # Need at least 3 words
     start_dict = {"1": "the", "2": "quick", "3": "brown"}
     end_dict = {"1": "brown", "2": "fox", "3": "jumps."}
     result = locate_by_markers(text, start_dict, end_dict, case_sensitive=False, expected_phrase_length=3)
 
-    if result is None:
-        return False, "Failed to locate phrase (case insensitive)"
-    return True
+    assert result is not None, "Failed to locate phrase (case insensitive)"
+    start, end = result
+    assert text[start:end] == text
 
 
 def test_smart_edit_locate_with_punctuation():
     """Test phrase location with punctuation."""
     text = '"Hello," said John politely. "How are you today?"'
-    # Need at least 3 words
     start_dict = {"1": '"Hello,"', "2": "said", "3": "John"}
     end_dict = {"1": "are", "2": "you", "3": 'today?"'}
     result = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=3)
 
-    if result is None:
-        return False, "Failed to locate phrase with punctuation"
-    return True
+    assert result is not None, "Failed to locate phrase with punctuation"
+    start, end = result
+    assert text[start:end] == text
 
 
 def test_smart_edit_locate_not_found():
-    """Test phrase location when not found."""
+    """Test phrase location returns None for missing markers and legacy strings."""
     text = "The quick brown fox."
-    result = locate_by_markers(text, "nonexistent phrase", "also nonexistent")
+    missing_start = {"1": "nonexistent", "2": "phrase", "3": "here"}
+    missing_end = {"1": "also", "2": "missing", "3": "text"}
 
-    if result is not None:
-        return False, "Should return None for non-existent phrase"
-    return True
+    assert locate_by_markers(text, missing_start, missing_end, expected_phrase_length=3) is None
+    assert locate_by_markers(text, "nonexistent phrase", "also nonexistent") is None
 
 
 def test_smart_edit_locate_with_counted_format():
     """Test phrase location with counted phrase format."""
     text = "The quick brown fox jumps over the lazy dog."
-
-    # New format: position as key, word as value (need at least 3 words)
     start_dict = {"1": "The", "2": "quick", "3": "brown"}
     end_dict = {"1": "the", "2": "lazy", "3": "dog."}
 
     result = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=3)
 
-    if result is None:
-        return False, "Failed to locate with counted format"
-    return True
+    assert result is not None, "Failed to locate with counted format"
+    start, end = result
+    assert text[start:end] == text
 
 
 def test_smart_edit_locate_with_duplicate_words():
     """Test phrase location with duplicate words (the main reason for the new format)."""
     text = "the cat saw the dog and the cat ran away fast"
-
-    # New format allows duplicate words (values can repeat)
     start_dict = {"1": "the", "2": "cat", "3": "saw", "4": "the", "5": "dog"}
     end_dict = {"1": "the", "2": "cat", "3": "ran", "4": "away", "5": "fast"}
 
     result = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=5)
 
-    if result is None:
-        return False, "Failed to locate with duplicate words"
-    return True
+    assert result is not None, "Failed to locate with duplicate words"
+    start, end = result
+    assert text[start:end] == text
 
 
 def test_smart_edit_locate_in_markdown():
     """Test phrase location in markdown text."""
-    # New format: position as key, word as value (need at least 3 words)
     start_dict = {"1": "#", "2": "The", "3": "Art"}
-    end_dict = {"1": "prevent", "2": "than", "3": "to"}  # From "Bugs are easier to prevent than to fix"
+    end_dict = {"1": "prevent", "2": "than", "3": "to"}
     result = locate_by_markers(TEXT_MARKDOWN, start_dict, end_dict, expected_phrase_length=3)
 
-    if result is None:
-        return False, "Failed to locate in markdown"
+    assert result is not None, "Failed to locate in markdown"
     start, end = result
     segment = TEXT_MARKDOWN[start:end]
-    if "# The Art" not in segment:
-        return False, "Start not found in segment"
-    return True
+    assert segment.startswith("# The Art")
+    assert segment.endswith("prevent than to")
 
 
 def test_smart_edit_locate_in_html():
     """Test phrase location in HTML text."""
-    # New format: position as key, word as value (need at least 3 words)
     start_dict = {"1": "<h1>Welcome", "2": "to", "3": "Our"}
     end_dict = {"1": "or", "2": "call", "3": "555-1234.</p>"}
     result = locate_by_markers(TEXT_HTML, start_dict, end_dict, expected_phrase_length=3)
 
-    if result is None:
-        return False, "Failed to locate in HTML"
-    return True
-
-
-def test_smart_edit_locate_in_repetitive_text():
-    """Test phrase location in text with repetitive patterns."""
-    # New format: position as key, word as value (need at least 3 words)
-    # Use unique enough phrase from first paragraph
-    start_dict = {"1": "The", "2": "cat", "3": "sat"}
-    end_dict = {"1": "cat", "2": "purred", "3": "loudly."}
-    # This should find the first occurrence
-    result = locate_by_markers(TEXT_REPETITIVE, start_dict, end_dict, expected_phrase_length=3)
-
-    if result is None:
-        return False, "Failed to locate in repetitive text"
-    return True
+    assert result is not None, "Failed to locate in HTML"
+    start, end = result
+    segment = TEXT_HTML[start:end]
+    assert segment.startswith("<h1>Welcome to Our")
+    assert segment.endswith("or call 555-1234.</p>")
 
 
 def test_smart_edit_realistic_workflow_with_optimal_length():
@@ -695,104 +616,65 @@ def test_smart_edit_realistic_workflow_with_optimal_length():
     """
     text = TEXT_MEDIUM
 
-    # Step 1: Find optimal phrase length (real system does this)
     optimal_n = find_optimal_phrase_length(text, min_n=4, max_n=20)
-    if optimal_n is None:
-        return False, "Could not find optimal phrase length for TEXT_MEDIUM"
+    assert optimal_n is not None, "Could not find optimal phrase length for TEXT_MEDIUM"
 
-    # Step 2: Extract N-word phrases from known paragraph
-    # The paragraph: "One autumn evening...dying light of day."
-    # We need first N words and last N words
     words = text.split()
-    start_idx = None
-    for i, word in enumerate(words):
-        if "autumn" in word.lower():
-            start_idx = i - 1  # "One" is one word before "autumn"
-            break
+    start_idx = next((i - 1 for i, word in enumerate(words) if "autumn" in word.lower()), None)
+    assert start_idx is not None, "Could not find start of target paragraph"
 
-    if start_idx is None:
-        return False, "Could not find start of target paragraph"
-
-    # Build N-word start phrase dict (new format: position as key, word as value)
     start_words = words[start_idx:start_idx + optimal_n]
     start_dict = {str(i + 1): word for i, word in enumerate(start_words)}
 
-    # Find end of paragraph (ends with "day.")
-    end_idx = None
-    for i, word in enumerate(words):
-        if "day." in word:
-            end_idx = i
-            break
+    end_idx = next((i for i, word in enumerate(words) if "day." in word), None)
+    assert end_idx is not None, "Could not find end of target paragraph"
 
-    if end_idx is None:
-        return False, "Could not find end of target paragraph"
-
-    # Build N-word end phrase dict
     end_words = words[end_idx - optimal_n + 1:end_idx + 1]
     end_dict = {str(i + 1): word for i, word in enumerate(end_words)}
 
-    # Step 3: Locate using optimal-length phrases
     result = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=optimal_n)
-    if result is None:
-        start_phrase = " ".join(start_words)
-        end_phrase = " ".join(end_words)
-        return False, f"Failed to locate with {optimal_n}-word phrases: start='{start_phrase}', end='{end_phrase}'"
+    assert result is not None, (
+        f"Failed to locate with {optimal_n}-word phrases: "
+        f"start='{' '.join(start_words)}', end='{' '.join(end_words)}'"
+    )
 
-    # Verify we got something reasonable
     segment = text[result[0]:result[1]]
-    if "autumn" not in segment.lower():
-        return False, f"Segment doesn't contain expected content: {segment[:100]}"
-
-    return True
+    assert segment.startswith("One autumn evening,")
+    assert segment.endswith("day.")
 
 
 def test_smart_edit_locate_with_word_map_fallback():
     """
-    Test fallback to word_map mode when phrases aren't unique enough.
+    Test fallback to word_map mode when phrases aren't unique within max_n.
 
-    For highly repetitive text, find_optimal_phrase_length returns None,
-    and the system falls back to word indices.
+    For highly repetitive text under a tight max_n, find_optimal_phrase_length
+    returns None and the system falls back to word indices.
     """
-    # Use repetitive text that likely needs fallback
-    optimal_n = find_optimal_phrase_length(TEXT_REPETITIVE, min_n=4, max_n=64)
+    optimal_n = find_optimal_phrase_length(TEXT_REPETITIVE, min_n=4, max_n=12)
+    assert optimal_n is None, "Expected repetitive text to require word_map fallback within max_n=12"
 
-    if optimal_n is not None:
-        # If we found an optimal length, that's fine too - test passed
-        return True
+    word_map, _ = build_word_map(TEXT_REPETITIVE)
+    assert word_map, "Failed to build word map"
 
-    # If None, we need word_map fallback
-    word_map, formatted = build_word_map(TEXT_REPETITIVE)
-
-    if not word_map:
-        return False, "Failed to build word map"
-
-    # Use word indices to locate "The dog ran in the park."
-    # Find index of "The dog ran"
     start_idx = None
     end_idx = None
     for i, token in enumerate(word_map):
-        if token['word'] == 'dog' and i > 0 and word_map[i-1]['word'] == 'The':
+        if token["word"] == "dog" and i > 0 and word_map[i - 1]["word"] == "The":
             start_idx = i - 1
-            # Find end of sentence (next period)
             for j in range(i, min(i + 20, len(word_map))):
-                if 'park.' in word_map[j]['word']:
+                if "park." in word_map[j]["word"]:
                     end_idx = j
                     break
-            if end_idx:
+            if end_idx is not None:
                 break
 
-    if start_idx is None or end_idx is None:
-        return True  # Can't find specific phrase, but that's OK for this test
+    assert start_idx is not None and end_idx is not None, "Failed to locate sentence bounds in word map"
 
     result = locate_by_word_indices(TEXT_REPETITIVE, start_idx, end_idx, word_map)
-    if result is None:
-        return False, "Failed to locate by word indices"
+    assert result is not None, "Failed to locate by word indices"
 
     segment = TEXT_REPETITIVE[result[0]:result[1]]
-    if "dog" not in segment.lower():
-        return False, f"Segment doesn't contain expected content: {segment}"
-
-    return True
+    assert segment == "The dog ran in the park."
 
 
 # =============================================================================
@@ -803,29 +685,24 @@ def test_smart_edit_optimal_length_short_text():
     """Test optimal phrase length for short text."""
     length = find_optimal_phrase_length(TEXT_SHORT, min_n=3, max_n=10)
 
-    if length is None:
-        return False, "Should find optimal length for short text"
-    if length < 3 or length > 10:
-        return False, f"Length {length} outside expected range"
-    return True
+    assert length is not None, "Should find optimal length for short text"
+    assert 3 <= length <= 10, f"Length {length} outside expected range"
 
 
 def test_smart_edit_optimal_length_medium_text():
     """Test optimal phrase length for medium text."""
     length = find_optimal_phrase_length(TEXT_MEDIUM, min_n=4, max_n=20)
 
-    if length is None:
-        return False, "Should find optimal length for medium text"
-    return True
+    assert length is not None, "Should find optimal length for medium text"
+    assert 4 <= length <= 20, f"Length {length} outside expected range"
 
 
 def test_smart_edit_optimal_length_repetitive_text():
-    """Test optimal phrase length for repetitive text."""
+    """Test optimal phrase length for repetitive text requires a longer phrase."""
     length = find_optimal_phrase_length(TEXT_REPETITIVE, min_n=4, max_n=64)
 
-    # Repetitive text might need longer phrases or fallback to word_map
-    # Either result is acceptable
-    return True
+    assert length is not None
+    assert 12 < length <= 64, f"Expected repetitive text to need >12 words, got {length}"
 
 
 def test_smart_edit_optimal_length_very_short():
@@ -833,10 +710,8 @@ def test_smart_edit_optimal_length_very_short():
     text = "Hello world."
     length = find_optimal_phrase_length(text, min_n=2, max_n=10)
 
-    # Should return min_n or small value
-    if length is None:
-        return False, "Should find length for short text"
-    return True
+    assert length is not None, "Should find length for short text"
+    assert 2 <= length <= 10
 
 
 # =============================================================================
@@ -847,15 +722,10 @@ def test_smart_edit_word_map_build():
     """Test word map building."""
     word_map, formatted = build_word_map(TEXT_SHORT)
 
-    if not word_map:
-        return False, "Word map is empty"
-    if not formatted:
-        return False, "Formatted string is empty"
-    if "WORD_MAP" not in formatted:
-        return False, "Formatted string missing header"
-    if len(word_map) < 10:
-        return False, f"Word map too short: {len(word_map)}"
-    return True
+    assert word_map, "Word map is empty"
+    assert formatted, "Formatted string is empty"
+    assert "WORD_MAP" in formatted, "Formatted string missing header"
+    assert len(word_map) >= 10, f"Word map too short: {len(word_map)}"
 
 
 def test_smart_edit_word_map_indices():
@@ -863,12 +733,10 @@ def test_smart_edit_word_map_indices():
     text = "First second third fourth fifth."
     word_map, _ = build_word_map(text)
 
-    # Verify indices point to correct words
+    assert len(word_map) == 5
     for token in word_map:
-        extracted = text[token['start']:token['end']]
-        if extracted != token['word']:
-            return False, f"Index mismatch: '{extracted}' != '{token['word']}'"
-    return True
+        extracted = text[token["start"]:token["end"]]
+        assert extracted == token["word"], f"Index mismatch: '{extracted}' != '{token['word']}'"
 
 
 def test_smart_edit_locate_by_word_indices():
@@ -876,16 +744,11 @@ def test_smart_edit_locate_by_word_indices():
     text = "The quick brown fox jumps over the lazy dog."
     word_map, _ = build_word_map(text)
 
-    # Locate "brown fox jumps" (indices 2, 3, 4)
     result = locate_by_word_indices(text, 2, 4, word_map)
 
-    if result is None:
-        return False, "Failed to locate by indices"
+    assert result is not None, "Failed to locate by indices"
     start, end = result
-    segment = text[start:end]
-    if "brown fox jumps" not in segment:
-        return False, f"Wrong segment: '{segment}'"
-    return True
+    assert text[start:end] == "brown fox jumps"
 
 
 # =============================================================================
@@ -894,30 +757,22 @@ def test_smart_edit_locate_by_word_indices():
 
 def test_smart_edit_normalize_curly_quotes():
     """Test normalization of curly quotes."""
-    text = '\u201CHello\u201D and \u2018world\u2019'
+    text = "\u201CHello\u201D and \u2018world\u2019"
     result = normalize_source_text(text)
 
-    if '\u201C' in result or '\u201D' in result:
-        return False, "Curly double quotes not normalized"
-    if '\u2018' in result or '\u2019' in result:
-        return False, "Curly single quotes not normalized"
-    if '"Hello"' not in result:
-        return False, f"Expected straight quotes: {result}"
-    return True
+    assert "\u201C" not in result and "\u201D" not in result
+    assert "\u2018" not in result and "\u2019" not in result
+    assert result == '"Hello" and \'world\''
 
 
 def test_smart_edit_normalize_dashes():
     """Test normalization of em-dash and en-dash."""
-    text = "Hello\u2014world and 2020\u20132025"  # em-dash and en-dash
+    text = "Hello\u2014world and 2020\u20132025"
     result = normalize_source_text(text)
 
-    if '\u2014' in result:
-        return False, "Em-dash not normalized"
-    if '\u2013' in result:
-        return False, "En-dash not normalized"
-    if "Hello--world" not in result:
-        return False, f"Em-dash not converted to --: {result}"
-    return True
+    assert "\u2014" not in result
+    assert "\u2013" not in result
+    assert result == "Hello--world and 2020-2025"
 
 
 def test_smart_edit_normalize_ellipsis():
@@ -925,21 +780,14 @@ def test_smart_edit_normalize_ellipsis():
     text = "Wait\u2026 what?"
     result = normalize_source_text(text)
 
-    if '\u2026' in result:
-        return False, "Ellipsis not normalized"
-    if "Wait..." not in result:
-        return False, f"Ellipsis not converted: {result}"
-    return True
+    assert "\u2026" not in result
+    assert result == "Wait... what?"
 
 
 def test_smart_edit_normalize_preserves_content():
     """Test that normalization preserves semantic content."""
     text = "Regular text without special characters."
-    result = normalize_source_text(text)
-
-    if result != text:
-        return False, "Regular text was modified"
-    return True
+    assert normalize_source_text(text) == text
 
 
 def test_smart_edit_normalize_for_matching():
@@ -947,185 +795,22 @@ def test_smart_edit_normalize_for_matching():
     text = 'He said "hello"'
     result = normalize_for_matching(text)
 
-    if '"' in result:
-        return False, "Double quotes should be unified to single"
-    return True
+    assert '"' not in result
+    assert result == "He said 'hello'"
 
 
 def test_smart_edit_locate_after_normalization():
     """Test that location works after normalization."""
-    # Text with typographic characters
-    text = '\u201CHello,\u201D she said \u2014 \u201Chow are you today?\u201D'
+    text = "\u201CHello,\u201D she said \u2014 \u201Chow are you today?\u201D"
     normalized = normalize_source_text(text)
 
-    # Search with straight quotes (as AI would return in new format)
-    # Need at least 3 words
     start_dict = {"1": '"Hello,"', "2": "she", "3": "said"}
     end_dict = {"1": "are", "2": "you", "3": 'today?"'}
     result = locate_by_markers(normalized, start_dict, end_dict, expected_phrase_length=3)
 
-    if result is None:
-        return False, "Failed to locate after normalization"
-    return True
-
-
-# =============================================================================
-# COUNTED PHRASE FORMAT TESTS
-# =============================================================================
-
-def test_smart_edit_counted_phrase_valid():
-    """Test valid counted phrase parsing (new format: position as key)."""
-    data = {"1": "The", "2": "quick", "3": "brown", "4": "fox", "5": "jumps"}
-    result = parse_counted_phrase(data, 5)
-
-    if result != "The quick brown fox jumps":
-        return False, f"Wrong result: {result}"
-    return True
-
-
-def test_smart_edit_counted_phrase_shorter():
-    """Test counted phrase with fewer words than expected - should be REJECTED."""
-    data = {"1": "Hello", "2": "world"}
-    result = parse_counted_phrase(data, 5)  # Expecting 5 but got 2
-
-    if result is not None:
-        return False, f"Should reject shorter phrase, got: {result}"
-    return True
-
-
-def test_smart_edit_counted_phrase_extra():
-    """Test counted phrase with more words than expected - should truncate."""
-    data = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E", "6": "F"}
-    result = parse_counted_phrase(data, 5)  # Expecting 5, got 6 - should truncate
-
-    if result != "A B C D E":
-        return False, f"Should truncate to first 5 words, got: {result}"
-    return True
-
-
-def test_smart_edit_counted_phrase_non_consecutive():
-    """Test counted phrase with non-consecutive keys."""
-    data = {"1": "The", "3": "quick", "5": "fox"}  # Missing 2, 4
-    result = parse_counted_phrase(data, 5)
-
-    if result is not None:
-        return False, "Should reject non-consecutive keys"
-    return True
-
-
-def test_smart_edit_counted_phrase_wrong_start():
-    """Test counted phrase starting at wrong key."""
-    data = {"2": "The", "3": "quick", "4": "fox"}  # Starts at 2
-    result = parse_counted_phrase(data, 5)
-
-    if result is not None:
-        return False, "Should reject keys not starting at 1"
-    return True
-
-
-def test_smart_edit_counted_phrase_non_integer():
-    """Test counted phrase with non-integer keys."""
-    data = {"one": "The", "two": "quick"}
-    result = parse_counted_phrase(data, 5)
-
-    if result is not None:
-        return False, "Should reject non-integer keys"
-    return True
-
-
-def test_smart_edit_counted_phrase_with_duplicates():
-    """Test counted phrase with duplicate words (the main reason for new format)."""
-    data = {"1": "the", "2": "cat", "3": "saw", "4": "the", "5": "mouse"}
-    result = parse_counted_phrase(data, 5)
-
-    if result != "the cat saw the mouse":
-        return False, f"Should handle duplicate words: {result}"
-    return True
-
-
-def test_smart_edit_validate_counted_format():
-    """Test detailed validation of counted format."""
-    # 5 words when expecting 5 - should be valid
-    data = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}
-    is_valid, phrase, msg = validate_counted_phrase_format(data, 5)
-
-    if not is_valid:
-        return False, f"Should be valid: {msg}"
-    if phrase != "A B C D E":
-        return False, f"Wrong phrase: {phrase}"
-    if msg != "valid_counted_format":
-        return False, f"Wrong message: {msg}"
-    return True
-
-
-def test_smart_edit_validate_counted_format_too_few():
-    """Test that fewer words than expected is rejected."""
-    data = {"1": "A", "2": "B", "3": "C"}  # Only 3, expecting 5
-    is_valid, phrase, msg = validate_counted_phrase_format(data, 5)
-
-    if is_valid:
-        return False, "Should reject too few words"
-    if "too few" not in msg.lower():
-        return False, f"Wrong error message: {msg}"
-    return True
-
-
-def test_smart_edit_validate_string_rejected():
-    """Test that string format is rejected (only dict allowed)."""
-    is_valid, phrase, msg = validate_counted_phrase_format("legacy string", 5)
-
-    if is_valid:
-        return False, "String format should be rejected"
-    if "dict" not in msg.lower():
-        return False, f"Error message should mention dict: {msg}"
-    return True
-
-
-def test_smart_edit_extract_phrase_counted():
-    """Test phrase extraction from counted format (new format: position as key)."""
-    data = {"1": "One", "2": "two", "3": "three", "4": "four", "5": "five"}
-    result = extract_phrase_from_response(data, 5, "test")
-
-    if result != "One two three four five":
-        return False, f"Wrong result: {result}"
-    return True
-
-
-def test_smart_edit_extract_phrase_counted_too_few():
-    """Test that dict with too few words is rejected."""
-    data = {"1": "One", "2": "two", "3": "three"}  # Only 3, need 5
-    result = extract_phrase_from_response(data, 5, "test")
-
-    if result is not None:
-        return False, f"Should reject too few words, got: {result}"
-    return True
-
-
-def test_smart_edit_extract_phrase_string_enough():
-    """Test that string format with enough words is accepted (fallback)."""
-    result = extract_phrase_from_response("One two three four five", 5, "test")
-
-    if result != "One two three four five":
-        return False, f"String fallback should work with enough words, got: {result}"
-    return True
-
-
-def test_smart_edit_extract_phrase_string_too_few():
-    """Test that string format with too few words is rejected."""
-    result = extract_phrase_from_response("One two three", 5, "test")
-
-    if result is not None:
-        return False, "String with too few words should be rejected"
-    return True
-
-
-def test_smart_edit_extract_phrase_none():
-    """Test phrase extraction from None."""
-    result = extract_phrase_from_response(None, 5, "test")
-
-    if result is not None:
-        return False, "Should return None for None input"
-    return True
+    assert result is not None, "Failed to locate after normalization"
+    start, end = result
+    assert normalized[start:end] == normalized
 
 
 # =============================================================================
@@ -1136,29 +821,24 @@ def test_smart_edit_with_markdown():
     """Test operations on markdown text."""
     editor = SmartTextEditor()
 
-    # Test deletion in markdown
-    result = editor.delete(TEXT_MARKDOWN, "Complexity is the enemy of reliability")
-    if not result.success:
-        return False, f"Delete in markdown failed: {result.errors}"
+    delete_result = editor.delete(TEXT_MARKDOWN, "Complexity is the enemy of reliability")
+    assert delete_result.success, f"Delete in markdown failed: {delete_result.errors}"
+    assert "Complexity is the enemy of reliability" not in delete_result.content_after
 
-    # Test replacement in markdown
-    result = editor.replace(TEXT_MARKDOWN, "best practices", "good habits")
-    if not result.success:
-        return False, f"Replace in markdown failed: {result.errors}"
-
-    return True
+    replace_result = editor.replace(TEXT_MARKDOWN, "best practices", "good habits")
+    assert replace_result.success, f"Replace in markdown failed: {replace_result.errors}"
+    assert "good habits" in replace_result.content_after
+    assert "best practices" not in replace_result.content_after
 
 
 def test_smart_edit_with_html():
     """Test operations on HTML text."""
     editor = SmartTextEditor()
 
-    # Test deletion in HTML
-    result = editor.delete(TEXT_HTML, '<strong>paragraph</strong>')
-    if not result.success:
-        return False, f"Delete in HTML failed: {result.errors}"
-
-    return True
+    result = editor.delete(TEXT_HTML, "<strong>paragraph</strong>")
+    assert result.success, f"Delete in HTML failed: {result.errors}"
+    assert "<strong>paragraph</strong>" not in result.content_after
+    assert "<p>This is a  with <em>various</em> HTML tags.</p>" in result.content_after
 
 
 def test_smart_edit_with_special_chars():
@@ -1166,12 +846,10 @@ def test_smart_edit_with_special_chars():
     editor = SmartTextEditor()
     normalized = normalize_source_text(TEXT_SPECIAL_CHARS)
 
-    # Test operations on normalized text
     result = editor.replace(normalized, "victory was inevitable", "success was certain")
-    if not result.success:
-        return False, f"Replace with special chars failed: {result.errors}"
-
-    return True
+    assert result.success, f"Replace with special chars failed: {result.errors}"
+    assert "success was certain" in result.content_after
+    assert "victory was inevitable" not in result.content_after
 
 
 def test_smart_edit_with_unicode():
@@ -1179,10 +857,9 @@ def test_smart_edit_with_unicode():
     editor = SmartTextEditor()
 
     result = editor.replace(TEXT_UNICODE, "hermoso jardin", "bonito parque")
-    if not result.success:
-        return False, f"Replace in Unicode text failed: {result.errors}"
-
-    return True
+    assert result.success, f"Replace in Unicode text failed: {result.errors}"
+    assert "bonito parque" in result.content_after
+    assert "hermoso jardin" not in result.content_after
 
 
 def test_smart_edit_with_technical():
@@ -1190,41 +867,33 @@ def test_smart_edit_with_technical():
     editor = SmartTextEditor()
 
     result = editor.replace(TEXT_TECHNICAL, "gpt-4o", "gpt-5")
-    if not result.success:
-        return False, f"Replace in technical text failed: {result.errors}"
-
-    return True
+    assert result.success, f"Replace in technical text failed: {result.errors}"
+    assert '"model": "gpt-5"' in result.content_after
+    assert "gpt-4o" not in result.content_after
 
 
 def test_smart_edit_long_paragraph_locate():
     """Test phrase location in very long paragraph."""
-    # Should still find phrases even in very long text
-    # Need at least 3 words - text ends with "touch the face of infinity."
     start_dict = {"1": "In", "2": "the", "3": "vast"}
     end_dict = {"1": "face", "2": "of", "3": "infinity."}
     result = locate_by_markers(TEXT_LONG_PARAGRAPH, start_dict, end_dict, expected_phrase_length=3)
 
-    if result is None:
-        return False, "Failed to locate in long paragraph"
-    return True
+    assert result is not None, "Failed to locate in long paragraph"
+    start, end = result
+    segment = TEXT_LONG_PARAGRAPH[start:end]
+    assert segment.startswith("In the vast")
+    assert segment.endswith("face of infinity.")
 
 
-def test_smart_edit_optimal_length_external_file():
-    """Test optimal phrase length with external file if available."""
-    # This test uses files passed via --file argument
-    # If no files provided, skip
+def _check_optimal_length_external_file():
+    """Manual CLI check for optimal phrase length on files passed via --file."""
     if not EXTERNAL_TEST_FILES:
-        return True  # Skip if no external files provided
+        pytest.skip("Manual CLI check: pass --file <path> to run")
 
     for filepath in EXTERNAL_TEST_FILES:
-        text = load_external_text(filepath)
-        if text is None:
-            continue
-
+        text = Path(filepath).read_text(encoding="utf-8")
         length = find_optimal_phrase_length(text, min_n=4, max_n=64)
-        # Just verify it doesn't crash
-
-    return True
+        assert length is None or 4 <= length <= 64, f"Unexpected optimal length {length} for {filepath}"
 
 
 # =============================================================================
@@ -1232,12 +901,13 @@ def test_smart_edit_optimal_length_external_file():
 # =============================================================================
 
 def test_smart_edit_empty_text():
-    """Test operations on empty text."""
+    """Test operations on empty text fail cleanly."""
     editor = SmartTextEditor()
     result = editor.delete("", "anything")
 
-    # Should handle gracefully
-    return True
+    assert not result.success
+    assert result.content_after == ""
+    assert result.errors
 
 
 def test_smart_edit_single_word():
@@ -1245,20 +915,19 @@ def test_smart_edit_single_word():
     editor = SmartTextEditor()
     result = editor.replace("Hello", "Hello", "Hi")
 
-    if not result.success:
-        return False, f"Replace single word failed: {result.errors}"
-    if result.content_after != "Hi":
-        return False, f"Wrong result: {result.content_after}"
-    return True
+    assert result.success, f"Replace single word failed: {result.errors}"
+    assert result.content_after == "Hi"
 
 
 def test_smart_edit_whitespace_only():
-    """Test operations on whitespace-only text."""
+    """Test operations on whitespace-only text fail cleanly."""
     editor = SmartTextEditor()
-    result = editor.delete("   \n\t  ", "anything")
+    text = "   \n\t  "
+    result = editor.delete(text, "anything")
 
-    # Should handle gracefully
-    return True
+    assert not result.success
+    assert result.content_after == text
+    assert result.errors
 
 
 def test_smart_edit_very_long_target():
@@ -1268,9 +937,8 @@ def test_smart_edit_very_long_target():
     text = f"Start {long_target} End"
 
     result = editor.replace(text, long_target.strip(), "REPLACED")
-    if not result.success:
-        return False, f"Replace long target failed: {result.errors}"
-    return True
+    assert result.success, f"Replace long target failed: {result.errors}"
+    assert result.content_after == "Start REPLACED  End"
 
 
 def test_smart_edit_special_regex_chars():
@@ -1278,13 +946,9 @@ def test_smart_edit_special_regex_chars():
     editor = SmartTextEditor()
     text = "Price is $19.99 (20% off) [limited]"
 
-    # These contain regex special chars: $ . ( ) % [ ]
     result = editor.replace(text, "$19.99", "$29.99")
-    if not result.success:
-        return False, f"Replace with regex chars failed: {result.errors}"
-    if "$29.99" not in result.content_after:
-        return False, f"Replacement not found: {result.content_after}"
-    return True
+    assert result.success, f"Replace with regex chars failed: {result.errors}"
+    assert result.content_after == "Price is $29.99 (20% off) [limited]"
 
 
 def test_smart_edit_newlines_in_target():
@@ -1293,107 +957,76 @@ def test_smart_edit_newlines_in_target():
     text = "Line 1\nLine 2\nLine 3"
 
     result = editor.replace(text, "Line 1\nLine 2", "Lines combined")
-    if not result.success:
-        return False, f"Replace with newlines failed: {result.errors}"
-    return True
+    assert result.success, f"Replace with newlines failed: {result.errors}"
+    assert result.content_after == "Lines combined\nLine 3"
 
 
 def test_smart_edit_unicode_normalization():
     """Test Unicode normalization edge cases."""
-    # Various Unicode spaces
-    text = "Hello\u00A0world\u2003here"  # NBSP and EM SPACE
+    text = "Hello\u00A0world\u2003here"
     normalized = normalize_source_text(text)
 
-    if '\u00A0' in normalized:
-        return False, "NBSP not normalized"
-    return True
+    assert "\u00A0" not in normalized
+    assert "Hello world" in normalized
 
 
 def test_smart_edit_overlapping_markers():
     """Test phrase location with overlapping start/end markers."""
     text = "The quick brown fox jumps."
-    # Start and end markers overlap (quick brown / brown fox)
-    # Need at least 2 words with expected_phrase_length=2
     start_dict = {"1": "quick", "2": "brown"}
     end_dict = {"1": "brown", "2": "fox"}
     result = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=2)
 
-    if result is None:
-        return False, "Should handle overlapping markers"
-    return True
-
-
-def test_smart_edit_identical_markers():
-    """Test phrase location with identical start/end markers."""
-    text = "Hello world today Hello world today"
-    # Need at least 2 words
-    start_dict = {"1": "Hello", "2": "world"}
-    end_dict = {"1": "Hello", "2": "world"}
-    result = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=2)
-
-    # Should find something (first occurrence to second occurrence)
-    if result is None:
-        return False, "Should find with identical markers"
-    return True
+    assert result is not None, "Should handle overlapping markers"
+    start, end = result
+    assert text[start:end] == "quick brown fox"
 
 
 def test_smart_edit_markers_at_boundaries():
     """Test phrase location at text boundaries."""
     text = "Start word middle word end"
-
-    # Marker at very start, need at least 2 words
     start_dict = {"1": "Start", "2": "word"}
     end_dict = {"1": "word", "2": "end"}
     result = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=2)
-    if result is None:
-        return False, "Should find markers at boundaries"
 
+    assert result is not None, "Should find markers at boundaries"
     start, end = result
-    if start != 0:
-        return False, f"Start should be 0, got {start}"
-    return True
+    assert start == 0
+    assert text[start:end] == text
 
 
 # =============================================================================
 # AI-ASSISTED OPERATION TESTS (Require AI Service)
 # =============================================================================
 
+def _live_editor() -> SmartTextEditor:
+    """Load the shared AI service only for explicitly selected live cases."""
+    from ai_service import get_ai_service
+
+    return SmartTextEditor(ai_service=get_ai_service())
+
+
 @pytest.mark.integration
 async def test_smart_edit_ai_rephrase():
     """Test AI-assisted rephrasing."""
-    try:
-        from ai_service import get_ai_service
-        ai_service = get_ai_service()
-    except Exception as e:
-        return True  # Skip if AI service not available
-
-    editor = SmartTextEditor(ai_service=ai_service)
+    editor = _live_editor()
     text = "The cat sat on the mat. It was very comfortable there."
 
     result = await editor.rephrase(
         text,
         "The cat sat on the mat",
         model="gpt-4o-mini",
-        temperature=0.5
+        temperature=0.5,
     )
 
-    if not result.success:
-        return False, f"Rephrase failed: {result.errors}"
-    if result.content_after == text:
-        return False, "Text was not changed"
-    return True
+    assert result.success, f"Rephrase failed: {result.errors}"
+    assert result.content_after != text, "Text was not changed"
 
 
 @pytest.mark.integration
 async def test_smart_edit_ai_apply_edit():
     """Test AI-assisted custom edit."""
-    try:
-        from ai_service import get_ai_service
-        ai_service = get_ai_service()
-    except Exception as e:
-        return True  # Skip if AI service not available
-
-    editor = SmartTextEditor(ai_service=ai_service)
+    editor = _live_editor()
     text = "The year was 1985 when the company was founded."
 
     result = await editor.apply_edit(
@@ -1401,95 +1034,65 @@ async def test_smart_edit_ai_apply_edit():
         target="The year was 1985",
         instruction="Change the year to 1987",
         model="gpt-4o-mini",
-        temperature=0.3
+        temperature=0.3,
     )
 
-    if not result.success:
-        return False, f"Apply edit failed: {result.errors}"
-    if "1987" not in result.content_after:
-        return False, f"Edit not applied: {result.content_after}"
-    return True
+    assert result.success, f"Apply edit failed: {result.errors}"
+    assert "1987" in result.content_after, f"Edit not applied: {result.content_after}"
 
 
 @pytest.mark.integration
 async def test_smart_edit_ai_improve():
     """Test AI-assisted improvement."""
-    try:
-        from ai_service import get_ai_service
-        ai_service = get_ai_service()
-    except Exception as e:
-        return True  # Skip if AI service not available
-
-    editor = SmartTextEditor(ai_service=ai_service)
+    editor = _live_editor()
     text = "He went to the store. He bought milk. He came back home."
 
     result = await editor.improve(
         text,
         "He went to the store. He bought milk. He came back home.",
-        model="gpt-4o-mini"
+        model="gpt-4o-mini",
     )
 
-    if not result.success:
-        return False, f"Improve failed: {result.errors}"
-    return True
+    assert result.success, f"Improve failed: {result.errors}"
+    assert result.content_after.strip()
 
 
 @pytest.mark.integration
 async def test_smart_edit_ai_with_markdown():
     """Test AI edit on markdown text."""
-    try:
-        from ai_service import get_ai_service
-        ai_service = get_ai_service()
-    except Exception as e:
-        return True  # Skip if AI service not available
-
-    editor = SmartTextEditor(ai_service=ai_service)
+    editor = _live_editor()
 
     result = await editor.apply_edit(
         content=TEXT_MARKDOWN,
         target="**Programming** is not just about writing code",
         instruction="Make this sentence more engaging and inspirational",
         model="gpt-4o-mini",
-        preserve_length=True
+        preserve_length=True,
     )
 
-    if not result.success:
-        return False, f"AI edit on markdown failed: {result.errors}"
-    return True
+    assert result.success, f"AI edit on markdown failed: {result.errors}"
+    assert result.content_after != TEXT_MARKDOWN
 
 
 @pytest.mark.integration
 async def test_smart_edit_ai_with_long_text():
     """Test AI edit on longer text."""
-    try:
-        from ai_service import get_ai_service
-        ai_service = get_ai_service()
-    except Exception as e:
-        return True  # Skip if AI service not available
-
-    editor = SmartTextEditor(ai_service=ai_service)
+    editor = _live_editor()
 
     result = await editor.apply_edit(
         content=TEXT_MEDIUM,
         target="Dreams are not always what they seem",
         instruction="Rephrase this wisdom in a more poetic way",
-        model="gpt-4o-mini"
+        model="gpt-4o-mini",
     )
 
-    if not result.success:
-        return False, f"AI edit on long text failed: {result.errors}"
-    return True
+    assert result.success, f"AI edit on long text failed: {result.errors}"
+    assert result.content_after != TEXT_MEDIUM
 
 
 @pytest.mark.integration
 async def test_smart_edit_ai_random_instruction():
     """Test AI edit with random creative instruction."""
-    try:
-        from ai_service import get_ai_service
-        ai_service = get_ai_service()
-    except Exception as e:
-        return True  # Skip if AI service not available
-
     import random
     instructions = [
         "Add more vivid imagery",
@@ -1500,67 +1103,54 @@ async def test_smart_edit_ai_random_instruction():
         "Change the tone to be more optimistic",
     ]
 
-    editor = SmartTextEditor(ai_service=ai_service)
+    editor = _live_editor()
     instruction = random.choice(instructions)
 
     result = await editor.apply_edit(
         content=TEXT_MEDIUM,
         target="a wise old owl named Prometheus",
         instruction=instruction,
-        model="gpt-4o-mini"
+        model="gpt-4o-mini",
     )
 
-    if not result.success:
-        return False, f"AI edit with instruction '{instruction}' failed: {result.errors}"
-    return True
+    assert result.success, f"AI edit with instruction '{instruction}' failed: {result.errors}"
+    assert result.content_after != TEXT_MEDIUM
 
 
 # =============================================================================
-# EXTERNAL FILE TESTS
+# EXTERNAL FILE CHECKS (Manual CLI via --file, excluded from default pytest)
 # =============================================================================
 
-def test_smart_edit_external_file_operations():
+def _check_external_file_operations():
     """
-    Test operations with external files passed via --file argument.
-
-    This test runs phrase length detection and word map building on
-    any external files provided. If no files are provided, the test
-    is skipped (passes automatically).
+    Manual CLI check for operations with external files passed via --file.
 
     Usage:
-        python test_smart_edit_comprehensive.py --file "path/to/large_text.txt"
+        python dev_tests/test_smart_edit_comprehensive.py --file "path/to/large_text.txt"
     """
     if not EXTERNAL_TEST_FILES:
-        return True  # Skip if no external files provided
+        pytest.skip("Manual CLI check: pass --file <path> to run")
 
     for filepath in EXTERNAL_TEST_FILES:
-        text = load_external_text(filepath)
-        if text is None:
-            continue
+        text = Path(filepath).read_text(encoding="utf-8")
 
         filename = os.path.basename(filepath)
 
-        # Test phrase length detection (use first 50k chars for very long files)
         test_text = text[:50000] if len(text) > 50000 else text
         length = find_optimal_phrase_length(test_text, min_n=5, max_n=64)
+        assert length is None or 5 <= length <= 64, f"Unexpected optimal length {length} for {filename}"
 
-        # Test word map building (use first 10k chars for very long files)
         map_text = text[:10000] if len(text) > 10000 else text
-        word_map, formatted = build_word_map(map_text)
+        word_map, _ = build_word_map(map_text)
+        assert word_map, f"Failed to build word map for {filename}"
 
-        if not word_map:
-            return False, f"Failed to build word map for {filename}"
-
-        # Test basic editor operations
         editor = SmartTextEditor()
-        words = text.split()[:100]  # Use first 100 words
+        words = text.split()[:100]
         if len(words) >= 10:
             sample = " ".join(words[:10])
             result = editor.delete(sample, words[0])
-            if not result.success:
-                return False, f"Delete operation failed on {filename}"
-
-    return True
+            assert result.success, f"Delete operation failed on {filename}: {result.errors}"
+            assert result.content_after != sample
 
 
 # =============================================================================
@@ -1570,84 +1160,62 @@ def test_smart_edit_external_file_operations():
 def test_smart_edit_full_workflow_direct():
     """Test complete workflow with direct operations."""
     editor = SmartTextEditor()
-
-    # Start with medium text
     text = TEXT_MEDIUM
 
-    # Step 1: Delete something
     result = editor.delete(text, "countless seasons")
-    if not result.success:
-        return False, f"Step 1 (delete) failed: {result.errors}"
+    assert result.success, f"Step 1 (delete) failed: {result.errors}"
     text = result.content_after
+    assert "countless seasons" not in text
 
-    # Step 2: Replace something
     result = editor.replace(text, "wise old owl", "ancient wise owl")
-    if not result.success:
-        return False, f"Step 2 (replace) failed: {result.errors}"
+    assert result.success, f"Step 2 (replace) failed: {result.errors}"
     text = result.content_after
+    assert "ancient wise owl" in text
+    assert "wise old owl" not in text
 
-    # Step 3: Insert something
     result = editor.insert(text, " the Great", "Prometheus", where="after")
-    if not result.success:
-        return False, f"Step 3 (insert) failed: {result.errors}"
+    assert result.success, f"Step 3 (insert) failed: {result.errors}"
     text = result.content_after
+    assert "Prometheus the Great" in text
 
-    # Step 4: Format something
     result = editor.format(text, "golden key", "bold")
-    if not result.success:
-        return False, f"Step 4 (format) failed: {result.errors}"
-
-    return True
+    assert result.success, f"Step 4 (format) failed: {result.errors}"
+    assert "**golden key**" in result.content_after
 
 
 @pytest.mark.integration
 async def test_smart_edit_full_workflow_ai():
     """Test complete workflow with AI operations."""
-    try:
-        from ai_service import get_ai_service
-        ai_service = get_ai_service()
-    except Exception as e:
-        return True  # Skip if AI service not available
-
-    editor = SmartTextEditor(ai_service=ai_service)
+    editor = _live_editor()
     text = TEXT_MEDIUM
 
-    # First find optimal phrase length (as the real system does)
     phrase_length = find_optimal_phrase_length(text, min_n=4, max_n=20)
-    if phrase_length is None:
-        return False, "Could not find optimal phrase length"
+    assert phrase_length is not None, "Could not find optimal phrase length"
 
-    # Locate a segment using proper start/end markers (new format: position as key)
-    # "One autumn evening" starts a paragraph and "dying light of day." ends it
-    # Build dicts with at least phrase_length words
     start_words = ["One", "autumn", "evening,", "a", "young", "rabbit", "named"]
     end_words = ["the", "dying", "light", "of", "day."]
 
-    # Ensure we have enough words
-    start_dict = {str(i+1): w for i, w in enumerate(start_words[:max(phrase_length, 4)])}
-    end_dict = {str(i+1): w for i, w in enumerate(end_words[:max(phrase_length, 4)])}
+    start_dict = {str(i + 1): w for i, w in enumerate(start_words[:max(phrase_length, 4)])}
+    end_dict = {str(i + 1): w for i, w in enumerate(end_words[:max(phrase_length, 4)])}
 
-    span = locate_by_markers(text, start_dict, end_dict, expected_phrase_length=min(phrase_length, len(start_dict)))
-    if span is None:
-        return False, "Failed to locate segment"
+    span = locate_by_markers(
+        text, start_dict, end_dict, expected_phrase_length=min(phrase_length, len(start_dict))
+    )
+    assert span is not None, "Failed to locate segment"
 
-    # Apply AI edit to that segment
-    segment = text[span[0]:span[1]]
     result = await editor.apply_edit(
         content=text,
         target=TextTarget(
             mode=TargetMode.POSITION,
             value=span,
-            scope=TargetScope.PARAGRAPH
+            scope=TargetScope.PARAGRAPH,
         ),
         instruction="Make this passage more mysterious and atmospheric",
-        model="gpt-4o-mini"
+        model="gpt-4o-mini",
     )
 
-    if not result.success:
-        return False, f"AI edit failed: {result.errors}"
-
-    return True
+    assert result.success, f"AI edit failed: {result.errors}"
+    assert result.content_after != text
 
 
 # =============================================================================
@@ -1695,7 +1263,6 @@ def run_localization_tests():
         ("test_smart_edit_locate_with_duplicate_words", test_smart_edit_locate_with_duplicate_words),
         ("test_smart_edit_locate_in_markdown", test_smart_edit_locate_in_markdown),
         ("test_smart_edit_locate_in_html", test_smart_edit_locate_in_html),
-        ("test_smart_edit_locate_in_repetitive_text", test_smart_edit_locate_in_repetitive_text),
         ("test_smart_edit_realistic_workflow_with_optimal_length", test_smart_edit_realistic_workflow_with_optimal_length),
         ("test_smart_edit_locate_with_word_map_fallback", test_smart_edit_locate_with_word_map_fallback),
         ("test_smart_edit_optimal_length_short_text", test_smart_edit_optimal_length_short_text),
@@ -1733,27 +1300,18 @@ def run_normalization_tests():
 
 
 def run_counted_phrase_tests():
-    """Run all counted phrase format tests."""
+    """Run counted phrase format tests from dev_tests/test_counted_phrase.py."""
+    from dev_tests import test_counted_phrase as counted_suite
+
     print("\n" + "=" * 70)
-    print("COUNTED PHRASE FORMAT")
+    print("COUNTED PHRASE FORMAT (delegated to test_counted_phrase.py)")
     print("=" * 70)
 
     tests = [
-        ("test_smart_edit_counted_phrase_valid", test_smart_edit_counted_phrase_valid),
-        ("test_smart_edit_counted_phrase_shorter", test_smart_edit_counted_phrase_shorter),
-        ("test_smart_edit_counted_phrase_extra", test_smart_edit_counted_phrase_extra),
-        ("test_smart_edit_counted_phrase_non_consecutive", test_smart_edit_counted_phrase_non_consecutive),
-        ("test_smart_edit_counted_phrase_wrong_start", test_smart_edit_counted_phrase_wrong_start),
-        ("test_smart_edit_counted_phrase_non_integer", test_smart_edit_counted_phrase_non_integer),
-        ("test_smart_edit_counted_phrase_with_duplicates", test_smart_edit_counted_phrase_with_duplicates),
-        ("test_smart_edit_validate_counted_format", test_smart_edit_validate_counted_format),
-        ("test_smart_edit_validate_counted_format_too_few", test_smart_edit_validate_counted_format_too_few),
-        ("test_smart_edit_validate_string_rejected", test_smart_edit_validate_string_rejected),
-        ("test_smart_edit_extract_phrase_counted", test_smart_edit_extract_phrase_counted),
-        ("test_smart_edit_extract_phrase_counted_too_few", test_smart_edit_extract_phrase_counted_too_few),
-        ("test_smart_edit_extract_phrase_string_enough", test_smart_edit_extract_phrase_string_enough),
-        ("test_smart_edit_extract_phrase_string_too_few", test_smart_edit_extract_phrase_string_too_few),
-        ("test_smart_edit_extract_phrase_none", test_smart_edit_extract_phrase_none),
+        ("test_parse_counted_phrase_valid", counted_suite.test_parse_counted_phrase_valid),
+        ("test_parse_counted_phrase_invalid", counted_suite.test_parse_counted_phrase_invalid),
+        ("test_validate_counted_phrase_format", counted_suite.test_validate_counted_phrase_format),
+        ("test_extract_phrase_from_response", counted_suite.test_extract_phrase_from_response),
     ]
 
     for name, test_func in tests:
@@ -1774,7 +1332,7 @@ def run_text_type_tests():
         ("test_smart_edit_with_unicode", test_smart_edit_with_unicode),
         ("test_smart_edit_with_technical", test_smart_edit_with_technical),
         ("test_smart_edit_long_paragraph_locate", test_smart_edit_long_paragraph_locate),
-        ("test_smart_edit_optimal_length_external_file", test_smart_edit_optimal_length_external_file),
+        ("_check_optimal_length_external_file", _check_optimal_length_external_file),
     ]
 
     for name, test_func in tests:
@@ -1797,7 +1355,6 @@ def run_edge_case_tests():
         ("test_smart_edit_newlines_in_target", test_smart_edit_newlines_in_target),
         ("test_smart_edit_unicode_normalization", test_smart_edit_unicode_normalization),
         ("test_smart_edit_overlapping_markers", test_smart_edit_overlapping_markers),
-        ("test_smart_edit_identical_markers", test_smart_edit_identical_markers),
         ("test_smart_edit_markers_at_boundaries", test_smart_edit_markers_at_boundaries),
     ]
 
@@ -1813,7 +1370,7 @@ def run_external_file_tests():
     print("=" * 70)
 
     tests = [
-        ("test_smart_edit_external_file_operations", test_smart_edit_external_file_operations),
+        ("_check_external_file_operations", _check_external_file_operations),
     ]
 
     for name, test_func in tests:

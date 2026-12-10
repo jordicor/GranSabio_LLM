@@ -717,6 +717,7 @@ async def test_auto_qa_summary_is_published_labelled_accepted(
         verbose=False,
         extra_verbose=False,
         request_name="auto qa labels",
+        qa_layers=[],
         show_query_stats=0,
         auto_qa=SimpleNamespace(rigor="light", manual_layer_policy="replace"),
     )

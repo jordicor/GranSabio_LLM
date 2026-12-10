@@ -137,6 +137,11 @@ async def debugger_session_details(
     _client_ip: str = Depends(require_internal_ip),
     _exposed: None = Depends(require_debugger_exposed),
 ):
+    return await read_session_details(session_id)
+
+
+async def read_session_details(session_id: str) -> dict:
+    """Read retained evidence; each HTTP caller must authorize the session first."""
     if not config.DEBUGGER.enabled:
         raise HTTPException(status_code=404, detail="Debugger interface is disabled")
 

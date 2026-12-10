@@ -558,14 +558,16 @@ def queue_debug_session_transition(
     if not debug_logger or (status is None and phase is None):
         return
     try:
-        task = asyncio.create_task(
-            _debug_record_session_transition(session_id, status=status, phase=phase),
-            name=f"debug-session-transition:{session_id}",
-        )
-        _track_background_task(task, _debug_status_update_tasks)
-        task.add_done_callback(_log_background_task_result)
+        loop = asyncio.get_running_loop()
     except RuntimeError:
         logger.debug("Unable to schedule debugger session transition (no running loop)")
+        return
+    task = loop.create_task(
+        _debug_record_session_transition(session_id, status=status, phase=phase),
+        name=f"debug-session-transition:{session_id}",
+    )
+    _track_background_task(task, _debug_status_update_tasks)
+    task.add_done_callback(_log_background_task_result)
 
 @app.on_event("startup")
 async def startup_event():
@@ -1959,21 +1961,22 @@ def queue_project_session_end(session: Dict[str, Any], session_id: str, status: 
     request_name = session.get("request_name")
     project_epoch = session.get("project_epoch")
     try:
-        task = asyncio.create_task(
-            publish_project_session_end(
-                project_id,
-                session_id,
-                status,
-                request_name,
-                project_epoch,
-            ),
-            name=f"project-session-end:{project_id}:{session_id}",
-        )
-        _track_background_task(task, _project_session_end_tasks)
-        task.add_done_callback(_log_background_task_result)
+        loop = asyncio.get_running_loop()
     except RuntimeError:
-        # If no running loop, skip publishing
         logger.debug("Unable to schedule project session end event (no running loop)")
+        return
+    task = loop.create_task(
+        publish_project_session_end(
+            project_id,
+            session_id,
+            status,
+            request_name,
+            project_epoch,
+        ),
+        name=f"project-session-end:{project_id}:{session_id}",
+    )
+    _track_background_task(task, _project_session_end_tasks)
+    task.add_done_callback(_log_background_task_result)
 
 
 async def subscribe_project_status(project_id: str) -> asyncio.Queue[str]:
@@ -2143,14 +2146,15 @@ def queue_project_status_event(session: Dict[str, Any], session_id: str, event_t
     if publisher is not None and not publisher.done():
         return
     try:
-        task = asyncio.create_task(
-            _publish_coalesced_project_status(project_id),
-            name=f"project-status-event:{project_id}",
-        )
+        loop = asyncio.get_running_loop()
     except RuntimeError:
         _project_status_event_pending.pop(project_id, None)
         logger.debug("Unable to schedule project status event (no running loop)")
         return
+    task = loop.create_task(
+        _publish_coalesced_project_status(project_id),
+        name=f"project-status-event:{project_id}",
+    )
     _project_status_event_tasks[project_id] = task
     _track_background_task(task, _project_status_event_task_set)
     task.add_done_callback(_log_background_task_result)

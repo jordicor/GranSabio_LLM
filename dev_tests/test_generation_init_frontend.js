@@ -31,7 +31,8 @@ function createInterface(responseBody, catalogResponse) {
             querySelector() { return null; }
         });
     }
-    for (const id of ['generatorModel', 'granSabioModel', 'qaModelSelect', 'addQaModelBtn']) {
+    for (const id of ['generatorModel', 'granSabioModel', 'qaModelSelect', 'addQaModelBtn',
+        'reasoningEffort', 'reasoningEffortGroup', 'thinkingBudgetGroup']) {
         elements.set(id, modelElement());
     }
     const requests = [];
@@ -40,6 +41,11 @@ function createInterface(responseBody, catalogResponse) {
     const alerts = [];
     const context = vm.createContext({
         console,
+        FormData: class {
+            constructor(form) { this.values = form.values; }
+            get(key) { return this.values.get(key) ?? null; }
+            has(key) { return this.values.has(key); }
+        },
         document: {
             getElementById: id => elements.get(id) || null,
             createElement: () => modelElement(),
@@ -75,7 +81,9 @@ function createInterface(responseBody, catalogResponse) {
             };
         }
     }
-    return { app: new TestInterface(), elements, requests, streams, timers, alerts };
+    const app = new TestInterface();
+    return { app, elements, requests, streams, timers, alerts,
+        collectFormData: () => Interface.prototype.collectFormData.call(app) };
 }
 
 async function clickStart(ui) {
@@ -105,6 +113,52 @@ test('personal model routes all text steps through the subscription without API 
     app.usePersonalSubscriptionForRequest(ordinary);
     assert.deepEqual(ordinary, { generator_model: 'api-model', qa_models: ['paid-reviewer'] });
 });
+
+test('subscription picker shows account levels and routes the selection to all personal steps', () => {
+    const { app, elements } = createInterface({});
+    app.updateWordCountPreview = () => {};
+    app.qaModels = [
+        { key: 'chatgpt/new-model', reasoning_effort: { supported: true, levels: ['high', 'max', 'ultra'], default: 'high' } },
+        { key: 'chatgpt/second', reasoning_effort: { supported: true, levels: ['low'], default: 'low' } },
+        { key: 'chatgpt/gpt-5-legacy', reasoning_effort: { supported: false, levels: [] } }
+    ];
+    app.updateReasoningControls('chatgpt/new-model');
+    const select = elements.get('reasoningEffort');
+    assert.deepEqual(select.children.map(option => option.value), ['', 'high', 'max', 'ultra']);
+    assert.equal(select.children[0].textContent, 'Model default (high)');
+    assert.equal(elements.get('reasoningEffortGroup').style.display, 'block');
+    const data = { generator_model: 'chatgpt/new-model', reasoning_effort: 'ultra' };
+    app.usePersonalSubscriptionForRequest(data);
+    assert.equal(data.llm_routing.global.params.reasoning_effort, 'ultra');
+    app.updateReasoningControls('chatgpt/second');
+    assert.deepEqual(select.children.map(option => option.value), ['', 'low']);
+    assert.equal(select.value, '');
+    app.updateReasoningControls('chatgpt/gpt-5-legacy');
+    assert.equal(elements.get('reasoningEffortGroup').style.display, 'none');
+    assert.equal(select.children.length, 0);
+});
+
+for (const everyStep of [false, true]) {
+    for (const effort of ['', 'max']) {
+        test(`subscription form sends selected effort with everyStep=${everyStep}, effort=${effort}`, () => {
+            const ui = createInterface({});
+            const values = new Map([
+                ['generatorModel', 'chatgpt/test-model'], ['reasoningEffort', effort],
+                ['prompt', 'Write text'], ['granSabioModel', 'api-model']
+            ]);
+            if (everyStep) values.set('personalSubscriptionOnly', 'on');
+            ui.elements.set('generationForm', { values, querySelectorAll: () => [] });
+            ui.elements.set('wordCountEnabled', { checked: false });
+            ui.elements.get('reasoningEffortGroup').style.display = 'block';
+            ui.elements.get('thinkingBudgetGroup').style.display = 'none';
+            ui.app.getSelectedQAModels = () => ['api-model'];
+            const payload = ui.collectFormData();
+            assert.equal(payload.reasoning_effort, effort || null);
+            if (everyStep) assert.equal(payload.llm_routing.global.params?.reasoning_effort, effort || undefined);
+            else assert.equal(payload.llm_routing, undefined);
+        });
+    }
+}
 
 const refusals = [
     {

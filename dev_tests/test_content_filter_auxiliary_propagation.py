@@ -489,7 +489,8 @@ async def test_gran_sabio_pause_turn_keeps_historical_fallback() -> None:
     )
 
     assert result.approved is False
-    assert RAW_PROVIDER_DETAIL in (result.error or "")
+    assert result.final_content == "Candidate."
+    assert result.error == "gran_sabio_review_failed"
 
 
 def _feedback_processor(stop: BaseException) -> FeedbackProcessor:

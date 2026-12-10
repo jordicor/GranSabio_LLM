@@ -201,6 +201,7 @@ async def get_qa_models():
                 "output_tokens": model["output_tokens"],
                 "pricing": model["pricing"],
                 "billing_mode": model.get("billing_mode", "api"),
+                "reasoning_effort": model.get("reasoning_effort", {}),
             })
 
     # Sort by QA priority (fast first, then standard, then premium)

@@ -379,7 +379,6 @@ async def test_regeneration_does_not_dispatch_retry_after_deadline(
         )
 
     assert result.approved is False
-    assert result.error is not None
-    assert "process deadline" in result.error
+    assert result.error == "gran_sabio_regeneration_failed"
     assert service.call_ai_with_validation_tools.await_count == 1
     service.generate_content.assert_not_awaited()

@@ -107,6 +107,7 @@ def base_test_client(mock_ai_service, mock_preflight_proceed):
          patch('core.app_state.ai_service', mock_ai_service), \
          patch('core.generation_routes.ai_service', mock_ai_service), \
          patch('core.generation_processor.ai_service', mock_ai_service), \
+         patch('core.generation_routes.process_content_generation', new_callable=AsyncMock), \
          patch('preflight_validator.run_preflight_validation', AsyncMock(return_value=mock_preflight_proceed)):
         from main import app
         client = TestClient(app, headers={"X-Forwarded-For": "127.0.0.1"})

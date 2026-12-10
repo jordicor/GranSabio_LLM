@@ -363,7 +363,7 @@ async def test_generate_with_logprobs_enforce_blocks_before_dispatch(service, mo
 
 
 # ---------------------------------------------------------------------------
-# Frontier 5: embeddings (incl. fallback-model re-admission)
+# Frontier 5: embeddings
 # ---------------------------------------------------------------------------
 
 
@@ -373,41 +373,17 @@ async def test_openai_embeddings_enforce_overflow_raises_no_empty_vectors(servic
     service.openai_client = MagicMock()
     service.openai_client.embeddings.create = AsyncMock()
 
-    with patch.object(context_budget, "resolve_token_limits",
+    with patch("ai_service.resolve_embedding_model",
+               return_value=("text-embedding-3-large", "openai")), \
+         patch.object(context_budget, "resolve_token_limits",
                       return_value=_tiny_verified("openai", "text-embedding-3-large")):
         with pytest.raises(ContextBudgetExceeded):
-            await service._get_openai_embeddings(
+            await service.get_embeddings(
                 ["a long chunk of text " * 50],
                 model="text-embedding-3-large",
             )
 
     service.openai_client.embeddings.create.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_openai_embeddings_fallback_readmits_against_fallback_model(service, monkeypatch):
-    monkeypatch.setenv("CONTEXT_ADMISSION_MODE", "enforce")
-    service.openai_client = MagicMock()
-    # Primary create raises a transient provider error; the fallback must re-admit.
-    service.openai_client.embeddings.create = AsyncMock(side_effect=RuntimeError("boom"))
-
-    def _limits_by_model(model):
-        if model == "fallback-emb":
-            return _tiny_verified("openai", "fallback-emb")
-        return _large_verified("openai", "primary-emb")
-
-    with patch("ai_service.resolve_call",
-               return_value=SimpleNamespace(model="fallback-emb")), \
-         patch.object(context_budget, "resolve_token_limits", side_effect=_limits_by_model):
-        with pytest.raises(ContextBudgetExceeded):
-            await service._get_openai_embeddings(
-                ["a long chunk of text " * 50],
-                model="primary-emb",
-            )
-
-    # Primary create was attempted once; the fallback create is never reached
-    # because the fallback-model admission fails closed.
-    assert service.openai_client.embeddings.create.await_count == 1
 
 
 # ---------------------------------------------------------------------------

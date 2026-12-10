@@ -127,6 +127,8 @@ def test_app_client_url_preserves_explicit_registry_and_daemon_environment(monke
     monkeypatch.setenv("OLLAMA_HOST", "0.0.0.0:11434")
     monkeypatch.setenv("GRANSABIO_OLLAMA_BASE_URL", "http://localhost:11434")
     monkeypatch.setenv("LLAMACPP_BASE_URL", "")
+    monkeypatch.setenv("OLLAMA_ENDPOINT_ALIAS", "ollama")
+    monkeypatch.setenv("LLAMACPP_ENDPOINT_ALIAS", "llamacpp")
     settings = Config()
     registry = build_local_endpoint_registry(settings)
     assert settings.OLLAMA_HOST == "http://localhost:11434"

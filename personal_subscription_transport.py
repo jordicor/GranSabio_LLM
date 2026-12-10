@@ -9,7 +9,13 @@ from typing import Any
 
 from openai import APIStatusError, AsyncOpenAI
 
-from personal_subscription import API_URL, SubscriptionError, get_personal_subscription
+from personal_subscription import (
+    API_URL,
+    MODEL_PREFIX,
+    SubscriptionError,
+    get_personal_subscription,
+    validate_subscription_reasoning,
+)
 
 
 def overload_retry_delay(exc: Exception, attempt: int) -> float:
@@ -38,6 +44,7 @@ async def stream_personal_response(
     settings: Any, *, model_id: str, prompt: str, instructions: str,
     shared_context: str | None = None, json_output: bool = False,
     json_schema: dict | None = None, request_timeout: float | None = None,
+    reasoning_effort: str | None = None,
 ):
     """Require terminal success; subscription-limit failures stay failures.
 
@@ -55,11 +62,15 @@ async def stream_personal_response(
         inputs.append({"role": "user", "content": shared_context})
     inputs.append({"role": "user", "content": prompt})
     async with service.access(settings, model_id) as token:
+        params = {}
+        if reasoning_effort is not None:
+            validate_subscription_reasoning(service.catalog()[MODEL_PREFIX + model_id], reasoning_effort)
+            params["reasoning"] = {"effort": reasoning_effort}
         async with AsyncOpenAI(api_key=token, base_url=API_URL, max_retries=0,
                                timeout=request_timeout or 600) as client:
             try:
                 stream = await client.responses.create(model=model_id, input=inputs, instructions=instructions,
-                                                       store=False, stream=True)
+                                                       store=False, stream=True, **params)
             except APIStatusError as exc:
                 # A real HTTP refusal before the Responses stream exists.
                 # The outer retry policy decides which statuses are eligible.

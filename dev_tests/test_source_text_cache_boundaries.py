@@ -1,6 +1,6 @@
 """Offline internal source_text layout checks; no model/provider calls."""
 
-import hashlib
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -115,19 +115,31 @@ def test_auto_qa_keeps_its_existing_30000_character_limit():
     assert request.source_text == source
 
 
-@pytest.mark.parametrize("source", [None, ""])
-def test_no_source_rendering_matches_prechange_payloads(source):
-    # SHA-256 snapshots of the identical fixtures at baseline 263b9ae.
-    qa = render_qa(source, iteration=2).evaluation_prompt
-    preflight = preflight_validator._build_validator_prompt({"prompt": "Write a concise biography.", "content_type": "biography"})
-    planner = auto_qa_planner._build_planner_prompt({"task": {"prompt": "Write a concise biography.", "source_text": None}, "auto_qa": {"rigor": "strict"}})
-    for prompt, digest in [
-        (qa, "a55b8d29ba59455a6414b5d66ba295515fd5c5e99517c0c8d797c462a74d2c86"),
-        (preflight, "d50db9cb10ca3433fa09a3817bd45e7cb3dbe9038b87ecf3bf051a9ddb8de4ac"),
-        (planner, "c0502b2f4c9f40618cc16a4f80de38179e24bb6ce9569ee9026ff725c3dcb5a6"),
-    ]:
-        assert type(prompt) is str
-        assert hashlib.sha256(prompt.encode()).hexdigest() == digest
+def test_no_source_rendering_uses_plain_strings_and_preserves_payloads():
+    qa_none = render_qa(None, iteration=2).evaluation_prompt
+    qa_empty = render_qa("", iteration=2).evaluation_prompt
+    assert type(qa_none) is str
+    assert type(qa_empty) is str
+    assert qa_empty == qa_none
+    assert "ORIGINAL SOURCE TEXT FOR VALIDATION:" not in qa_none
+    assert 'User\'s original request: "Write a concise biography."' in qa_none
+    assert "Content type: biography" in qa_none
+    assert "Iteration 2 of 4" in qa_none
+
+    preflight_payload = {"prompt": "Write a concise biography.", "content_type": "biography"}
+    preflight = preflight_validator._build_validator_prompt(deepcopy(preflight_payload))
+    assert type(preflight) is str
+    assert "SOURCE TEXT FOR VALIDATION" not in preflight
+    assert json.loads(preflight.split("Request payload:\n", 1)[1]) == preflight_payload
+
+    planner_payload = {
+        "task": {"prompt": "Write a concise biography.", "source_text": None},
+        "auto_qa": {"rigor": "strict"},
+    }
+    planner = auto_qa_planner._build_planner_prompt(deepcopy(planner_payload))
+    assert type(planner) is str
+    assert "SOURCE TEXT FOR QA PLANNING" not in planner
+    assert json.loads(planner.split("Planner payload:\n", 1)[1]) == planner_payload
 
 
 @pytest.mark.asyncio

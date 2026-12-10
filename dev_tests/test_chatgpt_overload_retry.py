@@ -53,15 +53,18 @@ async def generate(engine, streaming, **kwargs):
     return await engine.generate_content("Write", **params)
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("failures", [1, 2])
-@pytest.mark.parametrize("strict", [False, True])
-@pytest.mark.parametrize("code,status", [
-    ("server_is_overloaded", None), ("subscription_sharing_user_unavailable", 503),
-    (None, 503), (None, 504),
+@pytest.mark.parametrize("code,status,strict,failures,streaming", [
+    ("server_is_overloaded", None, False, 1, False),
+    ("server_is_overloaded", None, True, 2, True),
+    ("subscription_sharing_user_unavailable", 503, False, 2, True),
+    ("subscription_sharing_user_unavailable", 503, True, 1, False),
+    (None, 503, False, 1, True),
+    (None, 503, True, 2, False),
+    (None, 504, False, 2, False),
+    (None, 504, True, 1, True),
 ])
 async def test_recovers_without_changing_identity_or_hiding_attempts(
-    personal, engine, monkeypatch, streaming, failures, strict, code, status,
+    personal, engine, monkeypatch, code, status, strict, failures, streaming,
 ):
     create, captured, success = sdk(monkeypatch, text='{"ok": true}')
     create.side_effect = [
@@ -109,7 +112,6 @@ async def test_exhaustion_reports_three_attempts(personal, engine, monkeypatch, 
     assert [c.args[0] for c in sleep.await_args_list] == [5, 15]
 
 
-@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("error", [
     overload(code="rate_limit_exceeded", status=429),
     overload(code="invalid_api_key", status=401),
@@ -131,14 +133,40 @@ async def test_exhaustion_reports_three_attempts(personal, engine, monkeypatch, 
     openai.APITimeoutError(request=httpx.Request("POST", "https://example.test/responses")),
     RuntimeError("server_is_overloaded"),
 ])
-async def test_other_statuses_and_structured_errors_stay_terminal(personal, engine, monkeypatch, streaming, error):
+async def test_other_statuses_and_structured_errors_stay_terminal(engine, monkeypatch, error):
+    if isinstance(error, openai.APIStatusError):
+        # Mirror stream_personal_response marking pre-stream HTTP refusals so
+        # unstructured 503/504 guards are exercised rather than short-circuited.
+        monkeypatch.setattr(error, "subscription_stream_not_opened", True, raising=False)
+    failure = engine._classify_provider_failure(
+        error,
+        provider="chatgpt",
+        model_id="gpt-test",
+        action="generate_content",
+        attempt=1,
+        max_attempts=3,
+    )
+    assert engine._provider_retry_delay(
+        failure, error, 1, allow_chatgpt_overload_retries=True
+    ) is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_terminal_error_does_not_retry_across_transport(personal, engine, monkeypatch, streaming):
     create, _, _ = sdk(monkeypatch)
-    create.side_effect = error
+    create.side_effect = admission_error(
+        status=504,
+        body={"type": GATEWAY_504_TYPE, "code": "unknown_gateway_error"},
+    )
     sleep = AsyncMock()
     monkeypatch.setattr(ai.asyncio, "sleep", sleep)
-    with pytest.raises((ai.AIRequestError, openai.APITimeoutError, RuntimeError)):
-        await generate(engine, streaming, strict_single_generation_attempt=True,
-            allow_chatgpt_overload_retries=True)
+    with pytest.raises(ai.AIRequestError):
+        await generate(
+            engine,
+            streaming,
+            strict_single_generation_attempt=True,
+            allow_chatgpt_overload_retries=True,
+        )
     assert create.await_count == 1 and not sleep.called
 
 

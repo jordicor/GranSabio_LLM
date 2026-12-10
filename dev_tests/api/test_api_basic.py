@@ -1,16 +1,7 @@
 """
 Tests for API Endpoints - Basic CRUD Operations
 
-Sub-Phase 2.4: Tests for basic API endpoint functionality.
-This module tests health, models, generate validation, and status/result endpoints.
-
-Test Categories:
-1. Health Endpoint (5 tests)
-2. Models Endpoint (5 tests)
-3. Generate Endpoint Validation (20 tests)
-4. Status/Result Endpoints (10 tests)
-
-Total: 40 tests
+Tests health, API info, models, generate validation, and status/result/project endpoints.
 """
 
 import uuid
@@ -69,10 +60,12 @@ class InternalTestClient:
 @pytest.fixture
 def client():
     """Create a test client with mocked services and bypassed IP filter."""
-    # Patch security to bypass IP filter for testing
+    # Patch security to bypass IP filter and stub background generation so
+    # admission/status/result tests stay deterministic without provider calls.
     with patch('core.security.is_ip_allowed', return_value=True), \
          patch('core.app_state.get_ai_service') as mock_get_ai_service, \
-         patch('core.generation_routes.ai_service') as mock_ai_service:
+         patch('core.generation_routes.ai_service') as mock_ai_service, \
+         patch('core.generation_routes.process_content_generation', new_callable=AsyncMock):
 
         # Setup mock AI service
         mock_service = MagicMock()
@@ -151,98 +144,68 @@ def valid_generate_request_with_qa():
 
 
 # ============================================================================
-# Health Endpoint Tests (5 tests)
+# Health Endpoint Tests
 # ============================================================================
 
 class TestHealthEndpoint:
     """Tests for GET /health endpoint."""
 
-    def test_health_returns_200(self, client):
+    def test_health_returns_status_version_and_capabilities(self, client):
         """
         Given: A running API server
         When: GET /health is called
-        Then: Returns 200 OK
+        Then: Returns 200 JSON with healthy status, active session count,
+              ISO timestamp, structured version metadata, and capabilities
         """
         response = client.get("/health")
         assert response.status_code == 200
+        assert "application/json" in response.headers["content-type"]
 
-    def test_health_returns_healthy_status(self, client):
-        """
-        Given: A running API server
-        When: GET /health is called
-        Then: Returns status 'healthy'
-        """
-        response = client.get("/health")
         data = response.json()
         assert data["status"] == "healthy"
-
-    def test_health_includes_active_sessions_count(self, client):
-        """
-        Given: A running API server
-        When: GET /health is called
-        Then: Response includes active_sessions count
-        """
-        response = client.get("/health")
-        data = response.json()
         assert "active_sessions" in data
         assert isinstance(data["active_sessions"], int)
+        assert not isinstance(data["active_sessions"], bool)
 
-    def test_health_includes_timestamp(self, client):
-        """
-        Given: A running API server
-        When: GET /health is called
-        Then: Response includes ISO timestamp
-        """
-        response = client.get("/health")
-        data = response.json()
         assert "timestamp" in data
-        # Validate ISO format (basic check)
         assert "T" in data["timestamp"]
+        assert isinstance(datetime.fromisoformat(data["timestamp"]), datetime)
 
-    def test_health_returns_json_content_type(self, client):
-        """
-        Given: A running API server
-        When: GET /health is called
-        Then: Content-Type is application/json
-        """
-        response = client.get("/health")
-        assert "application/json" in response.headers["content-type"]
+        assert "version" in data
+        version = data["version"]
+        assert isinstance(version, dict)
+        for key in ("commit", "label", "dirty_files_at_startup", "started_at"):
+            assert key in version, f"missing key in version payload: {key}"
+        assert version["commit"] is None or isinstance(version["commit"], str)
+        assert isinstance(version["label"], str)
+        assert len(version["label"]) > 0
+        dirty = version["dirty_files_at_startup"]
+        assert dirty is None or isinstance(dirty, int)
+        assert not isinstance(dirty, bool)
+        started_at = version["started_at"]
+        assert isinstance(started_at, str)
+        assert isinstance(datetime.fromisoformat(started_at), datetime)
+
+        assert data["capabilities"]["include_default_system_context"] is True
 
 
 # ============================================================================
-# API Info Endpoint Tests (part of Models tests)
+# API Info Endpoint Tests
 # ============================================================================
 
 class TestApiInfoEndpoint:
     """Tests for GET /api endpoint."""
 
-    def test_api_info_returns_200(self, client):
+    def test_api_info_returns_service_and_status(self, client):
         """
         Given: A running API server
         When: GET /api is called
-        Then: Returns 200 OK
+        Then: Returns 200 OK with service name and operational status
         """
         response = client.get("/api")
         assert response.status_code == 200
-
-    def test_api_info_includes_service_name(self, client):
-        """
-        Given: A running API server
-        When: GET /api is called
-        Then: Response includes service name
-        """
-        response = client.get("/api")
         data = response.json()
         assert data["service"] == "Gran Sabio LLM Engine"
-
-    def test_api_info_includes_status(self, client):
-        """
-        Given: A running API server
-        When: GET /api is called
-        Then: Response includes operational status
-        """
-        response = client.get("/api")
-        data = response.json()
         assert data["status"] == "operational"
 
 
@@ -629,22 +592,6 @@ class TestGenerateEndpointValidation:
         # Pydantic validation catches this before endpoint logic
         assert response.status_code == 422
 
-    def test_generate_project_id_too_long_returns_400(self, client):
-        """
-        Given: project_id longer than 128 characters
-        When: POST /generate is called
-        Then: Returns 400 Bad Request
-        """
-        long_project_id = "x" * 129
-        response = client.post("/generate", json={
-            "prompt": "Write a comprehensive article about software testing",
-            "generator_model": "gpt-4o",
-            "qa_layers": [],
-            "project_id": long_project_id
-        })
-        assert response.status_code == 400
-        assert "project_id" in response.json()["detail"].lower()
-
     def test_generate_context_documents_without_username_returns_400(self, client):
         """
         Given: context_documents provided without username
@@ -788,13 +735,15 @@ class TestGenerateEndpointValidation:
         """
         Given: Valid request
         When: POST /generate is called
-        Then: Returns recommended_timeout_seconds
+        Then: Returns a positive integer recommended_timeout_seconds
         """
         response = client.post("/generate", json=valid_generate_request)
         assert response.status_code == 200
         data = response.json()
         assert "recommended_timeout_seconds" in data
         assert isinstance(data["recommended_timeout_seconds"], int)
+        assert not isinstance(data["recommended_timeout_seconds"], bool)
+        assert data["recommended_timeout_seconds"] > 0
 
     def test_generate_preflight_reject_returns_preflight_rejected_status(
         self, client, valid_generate_request_with_qa, mock_preflight_reject

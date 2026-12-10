@@ -1019,6 +1019,16 @@ Switching refreshes the target account's models before activating it; a failed
 refresh leaves the previous account selected. Reload the main app after changing
 accounts. An active request must finish before switching or disconnecting.
 
+For subscription models, **Reasoning Effort** lists the levels advertised by the
+selected account's model catalog. Choose a level to send it as `reasoning.effort`
+to OpenAI, or leave **Model default** selected to use the provider's default.
+With **Use this personal model for every step** enabled, the chosen effort also
+applies to the routed checks and reviews. API clients use `reasoning_effort` for
+generation and `llm_routing.global.params.reasoning_effort` for all routed steps.
+Unsupported explicit levels fail validation. Refresh models on the account page
+and reload the main page to update available levels. Startup also refreshes saved
+catalogs, including accounts connected before reasoning selection was added.
+
 Disconnect discovers OpenAI's revocation endpoint, revokes the selected account's
 renewable session, and clears its local tokens only after OpenAI confirms success.
 The saved account registration remains available for signing in again. If

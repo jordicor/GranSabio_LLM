@@ -148,30 +148,6 @@ class TestGenerateEndpoint:
         # When no explicit project_id, session_id becomes project_id
         assert data["project_id"] == data["session_id"]
 
-    def test_generate_with_explicit_project_id(self, base_test_client, valid_generation_request):
-        """
-        Given: Request with explicit project_id
-        When: POST /generate
-        Then: Returns the provided project_id
-        """
-        valid_generation_request["project_id"] = "explicit-project-123"
-        response = base_test_client.post("/generate", json=valid_generation_request)
-        assert response.status_code == 200
-        data = response.json()
-        assert data["project_id"] == "explicit-project-123"
-
-    def test_generate_missing_prompt_returns_422(self, base_test_client):
-        """
-        Given: Request without prompt
-        When: POST /generate
-        Then: Returns 422 validation error
-        """
-        response = base_test_client.post("/generate", json={
-            "generator_model": "gpt-4o",
-            "content_type": "article"
-        })
-        assert response.status_code == 422
-
     def test_generate_uses_routed_default_model(self, base_test_client):
         """
         Given: Request without the legacy generator_model field
@@ -228,18 +204,6 @@ class TestGenerateEndpoint:
         response = base_test_client.post("/generate", json=valid_generation_request)
         assert response.status_code == 200
 
-    def test_generate_returns_recommended_timeout(self, base_test_client, valid_generation_request):
-        """
-        Given: Valid generation request
-        When: POST /generate
-        Then: Returns recommended_timeout_seconds
-        """
-        response = base_test_client.post("/generate", json=valid_generation_request)
-        assert response.status_code == 200
-        data = response.json()
-        assert "recommended_timeout_seconds" in data
-        assert data["recommended_timeout_seconds"] > 0
-
     def test_generate_cancelled_project_returns_403(self, base_test_client, valid_generation_request):
         """
         Given: A cancelled project
@@ -266,15 +230,6 @@ class TestGenerateEndpoint:
 
 class TestSessionStatus:
     """Tests for session status tracking."""
-
-    def test_status_unknown_session_returns_404(self, base_test_client):
-        """
-        Given: Unknown session_id
-        When: GET /status/{session_id}
-        Then: Returns 404
-        """
-        response = base_test_client.get("/status/nonexistent-session-123")
-        assert response.status_code == 404
 
     def test_status_returns_session_info(self, base_test_client, valid_generation_request):
         """
@@ -325,40 +280,6 @@ class TestSessionStatus:
 
 
 # ============================================================================
-# Result Retrieval Tests
-# ============================================================================
-
-class TestResultRetrieval:
-    """Tests for result retrieval."""
-
-    def test_result_unknown_session_returns_404(self, base_test_client):
-        """
-        Given: Unknown session_id
-        When: GET /result/{session_id}
-        Then: Returns 404
-        """
-        response = base_test_client.get("/result/nonexistent-session-123")
-        assert response.status_code == 404
-
-    def test_result_in_progress_returns_202(self, base_test_client, valid_generation_request):
-        """
-        Given: Session still in progress
-        When: GET /result/{session_id}
-        Then: Returns 202 with Retry-After header
-        """
-        # Create a session
-        gen_response = base_test_client.post("/generate", json=valid_generation_request)
-        session_id = gen_response.json()["session_id"]
-
-        # Immediately check result (likely still in progress)
-        result_response = base_test_client.get(f"/result/{session_id}")
-        # Could be 200 (if fast) or 202 (if still running)
-        assert result_response.status_code in [200, 202]
-        if result_response.status_code == 202:
-            assert "Retry-After" in result_response.headers
-
-
-# ============================================================================
 # Project Status Tests
 # ============================================================================
 
@@ -400,16 +321,6 @@ class TestProjectStatus:
         assert "active_sessions" in summary
         assert "completed_sessions" in summary
 
-    def test_project_status_invalid_id_returns_400(self, base_test_client):
-        """
-        Given: Invalid project_id (too long)
-        When: GET /status/project/{project_id}
-        Then: Returns 400
-        """
-        long_id = "a" * 200
-        response = base_test_client.get(f"/status/project/{long_id}")
-        assert response.status_code == 400
-
     def test_project_status_idle_when_no_sessions(self, base_test_client):
         """
         Given: Project with no sessions
@@ -429,15 +340,6 @@ class TestProjectStatus:
 
 class TestStopSession:
     """Tests for session cancellation."""
-
-    def test_stop_unknown_session_returns_404(self, base_test_client):
-        """
-        Given: Unknown session_id
-        When: POST /stop/{session_id}
-        Then: Returns 404
-        """
-        response = base_test_client.post("/stop/nonexistent-session-123")
-        assert response.status_code == 404
 
     def test_stop_active_session_returns_success(self, base_test_client, valid_generation_request):
         """

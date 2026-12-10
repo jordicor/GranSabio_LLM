@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
@@ -398,22 +398,7 @@ async def test_generate_content_does_not_pass_openrouter_options_to_openai(
 ) -> None:
     _configure_public_dispatch(monkeypatch, service, provider="openai")
 
-    async def fake_openai(
-        _prompt,
-        _model_id,
-        _temperature,
-        _max_tokens,
-        _system_prompt,
-        _reasoning_effort,
-        *,
-        extra_verbose,
-        request_timeout,
-        json_output,
-        json_schema,
-        images,
-    ):
-        del extra_verbose, request_timeout, json_output, json_schema, images
-        return "ok", {}
+    fake_openai = create_autospec(service._generate_openai, return_value=("ok", {}))
 
     async def run_once(operation, **_kwargs):
         return await operation()
@@ -426,6 +411,7 @@ async def test_generate_content_does_not_pass_openrouter_options_to_openai(
         "openai/test-model",
         system_prompt="system",
     ) == "ok"
+    fake_openai.assert_awaited_once()
 
 
 @pytest.mark.asyncio

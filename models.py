@@ -1253,7 +1253,7 @@ class ContentRequest(BaseModel):
     # Reasoning/Thinking tokens configuration
     reasoning_effort: Optional[str] = Field(
         default=None,
-        description="Reasoning effort level for GPT-5 models (none, low, medium, high)"
+        description="Reasoning effort level supported by the selected model; ChatGPT subscription levels come from the account catalog"
     )
     thinking_budget_tokens: Optional[int] = Field(
         default=None,

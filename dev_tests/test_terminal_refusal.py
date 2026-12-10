@@ -251,15 +251,17 @@ async def test_embedding_refusals_are_not_swallowed_or_sent_to_the_fallback_mode
     initialized_service.google_new_client = MagicMock()
     initialized_service.google_new_client.aio.models.embed_content = AsyncMock(side_effect=google_refusal)
 
-    with patch("ai_service.resolve_call", return_value=SimpleNamespace(model="fallback-emb")):
+    with patch("ai_service.resolve_embedding_model", return_value=("primary-emb", "openai")):
         with pytest.raises(_SpendRefused) as raised:
-            await initialized_service._get_openai_embeddings(["a chunk"], model="primary-emb")
+            await initialized_service.get_embeddings(["a chunk"], model="primary-emb")
     assert raised.value is openai_refusal
     assert initialized_service.openai_client.embeddings.create.await_count == 1
 
-    with pytest.raises(_SpendRefused) as raised:
-        await initialized_service._get_google_embeddings(["a chunk"], model="text-embedding-004")
+    with patch("ai_service.resolve_embedding_model", return_value=("text-embedding-004", "gemini")):
+        with pytest.raises(_SpendRefused) as raised:
+            await initialized_service.get_embeddings(["a chunk"], model="text-embedding-004")
     assert raised.value is google_refusal
+    assert initialized_service.google_new_client.aio.models.embed_content.await_count == 1
     health_failure.assert_not_awaited()
 
 

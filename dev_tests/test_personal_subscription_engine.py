@@ -76,7 +76,7 @@ async def engine(monkeypatch):
     monkeypatch.setattr(config, "PROVIDER_BUDGET_LEDGER_PATH", "")
     service = ai.AIService()
     yield service
-    await service.http_connector.close()
+    await service.close()
 
 
 async def test_subscription_generation_uses_own_credentials_and_supported_wire_fields(personal, engine, monkeypatch):
@@ -103,6 +103,96 @@ async def test_subscription_generation_uses_own_credentials_and_supported_wire_f
     assert tracker._records[0].cost_usd == 0
     assert tracker._records[0].cost_basis == "catalog_estimate"
     assert tracker._records[0].api_equivalent_cost_usd is None  # Unmapped subscription slug.
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("effort", [None, "low", "high", "max", "ultra"])
+async def test_subscription_sends_selected_effort_exactly(personal, engine, monkeypatch, streaming, effort):
+    personal.state["accounts"]["first"]["models"][0].update(
+        supported_reasoning_levels=[{"effort": level} for level in ("low", "high", "max", "ultra")],
+        default_reasoning_level="low",
+    )
+    # A paid model with the same slug must not clamp the subscription selection.
+    config.spec_catalog["model_specifications"]["openai"]["gpt-test"]["reasoning_effort"] = {
+        "supported": True, "levels": ["low", "medium"], "default": "medium",
+    }
+    create, _, _ = sdk(monkeypatch)
+    kwargs = {"model": "chatgpt/gpt-test", "max_tokens": 100, "reasoning_effort": effort}
+    if streaming:
+        chunks = [str(chunk) async for chunk in engine.generate_content_stream("Write a text", **kwargs)]
+        assert "".join(chunks) == "An original short text."
+    else:
+        assert await engine.generate_content("Write a text", **kwargs) == "An original short text."
+    if effort is None:
+        assert "reasoning" not in create.call_args.kwargs
+    else:
+        assert create.call_args.kwargs["reasoning"] == {"effort": effort}
+
+
+@pytest.mark.parametrize("levels", [[], ["low", "high"]])
+async def test_subscription_rejects_unadvertised_effort_before_inference(personal, engine, monkeypatch, levels):
+    personal.state["accounts"]["first"]["models"][0]["supported_reasoning_levels"] = levels
+    create, _, _ = sdk(monkeypatch)
+    with pytest.raises(ps.SubscriptionError, match="does not advertise reasoning_effort"):
+        await engine.generate_content("Write a text", model="chatgpt/gpt-test", max_tokens=100,
+                                      reasoning_effort="max")
+    create.assert_not_called()
+
+
+async def test_subscription_picker_exposes_account_levels(personal):
+    from core.analytics_routes import get_qa_models
+
+    personal.state["accounts"]["first"]["models"][0].update(
+        supported_reasoning_levels=[{"effort": "high"}, {"effort": "max"}],
+        default_reasoning_level="high",
+    )
+    response = await get_qa_models()
+    model = next(model for model in response["qa_models"] if model["key"] == "chatgpt/gpt-test")
+    assert model["reasoning_effort"] == {"supported": True, "levels": ["high", "max"], "default": "high"}
+
+
+@pytest.mark.parametrize("operation", ["auto_qa", "accent", "smart_edit"])
+async def test_subscription_auxiliary_calls_send_selected_effort(personal, engine, monkeypatch, operation):
+    from core.generation_routes import _apply_request_model_routing
+    from models import ContentRequest
+
+    personal.state["accounts"]["first"]["models"][0]["supported_reasoning_levels"] = ["max"]
+    model = "chatgpt/gpt-test"
+    request = ContentRequest(prompt="Write a clear paragraph.", generator_model=model,
+        qa_models=[model], gran_sabio_model=model, arbiter_model=model,
+        auto_qa={"enabled": True, "rigor": "light"},
+        llm_routing={"global": {"model": model, "params": {"reasoning_effort": "max"}}})
+    _apply_request_model_routing(request, request.model_fields_set)
+    if operation == "auto_qa":
+        from auto_qa_planner import run_auto_qa_planning
+        from dev_tests.test_auto_qa_planner import _plan
+        from model_aliasing import ModelAliasRegistry
+
+        create, _, _ = sdk(monkeypatch, text=json.dumps(_plan()))
+        await run_auto_qa_planning(engine, request,
+            model_alias_registry=ModelAliasRegistry.from_request(request, preflight_model=model))
+    elif operation == "accent":
+        create, _, _ = sdk(monkeypatch, text='{"score": 9, "findings": [], "approved": true}')
+        await engine.audit_accent("A short paragraph.", language="en", criteria_block="Clear wording",
+            min_score=8, timeout_seconds=5, max_tokens=200, on_error="fail_closed",
+            llm_routing=request._llm_routing)
+    else:
+        from core import generation_processor
+        from smart_edit import OperationType, SeverityLevel, TextEditRange
+
+        monkeypatch.setattr(generation_processor, "_debug_record_event", AsyncMock())
+        create, _, _ = sdk(monkeypatch, text="Alpha beta gamma improved delta epsilon zeta.")
+        session = {"verbose_log": [], "marker_config": {"phrase_length": 3}, "smart_edit_data": {
+            "base_content": "Alpha beta gamma delta epsilon zeta.",
+            "edit_ranges": [TextEditRange(marker_mode="phrase", paragraph_start="Alpha beta gamma",
+                paragraph_end="delta epsilon zeta.", edit_type=OperationType.IMPROVE,
+                edit_instruction="Make this clearer.", issue_severity=SeverityLevel.MINOR,
+                issue_description="Unclear text", can_use_direct=False)],
+        }}
+        result = await generation_processor._generate_smart_edits(
+            session, request, engine, None, "subscription-effort-test", 1)
+        assert "improved" in result
+    assert create.call_args.kwargs["reasoning"] == {"effort": "max"}
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -253,23 +343,132 @@ async def test_hosted_context_hides_models_and_blocks_provider_dispatch(personal
             pytest.fail("Managed service must be blocked even outside HTTP")
 
 
-def test_personal_request_routes_hidden_checks_and_autoqa_without_api_keys(personal, monkeypatch):
+@pytest.mark.parametrize("effort", [None, "max", "ultra"])
+def test_personal_request_routes_hidden_checks_and_autoqa_without_api_keys(personal, monkeypatch, effort):
     from core.generation_routes import _apply_request_model_routing
     from llm_routing import resolve_call, resolve_call_models
     from models import ContentRequest
 
     monkeypatch.setattr(config, "OPENAI_API_KEY", "")
     model = "chatgpt/gpt-test"
+    personal.state["accounts"]["first"]["models"][0]["supported_reasoning_levels"] = ["max", "ultra"]
+    params = {"reasoning_effort": effort} if effort else {}
     request = ContentRequest(prompt="Write an original short text.", generator_model=model,
-        llm_routing={"global": {"model": model}}, qa_models=[model], gran_sabio_model=model,
+        llm_routing={"global": {"model": model, "params": params}}, qa_models=[model], gran_sabio_model=model,
         arbiter_model=model, auto_qa={"enabled": True, "rigor": "light"}, feedback_memory_enabled=False)
     _apply_request_model_routing(request, request.model_fields_set)
     for call in ("generation.main", "generation.json_retry", "generation.smart_edit", "preflight.validate",
                  "auto_qa.plan", "arbiter.resolve", "gransabio.review", "gransabio.regenerate", "gransabio.escalation"):
         route = resolve_call(call, request=request)
         assert route.model == model and config.get_model_info(route.model)["provider"] == "chatgpt"
+        assert route.params.get("reasoning_effort") == effort
+    assert request.reasoning_effort == effort
+    qa_route = resolve_call_models("qa.evaluate_layer", request=request).models[0]
+    assert qa_route.get("params", {}).get("reasoning_effort") == effort
+    from models import normalize_qa_models_config
+
+    assert normalize_qa_models_config(request.qa_models)[0].reasoning_effort == effort
     assert [route["model"] for route in resolve_call_models("qa.evaluate_layer", request=request).models] == [model]
     assert not request.feedback_memory_enabled
+
+
+@pytest.mark.parametrize("effort_fields", [{}, {"reasoning_effort": None}, {"reasoning_effort": "max"}])
+def test_mixed_subscription_generator_keeps_effort_on_json_retry(personal, effort_fields):
+    from core.generation_routes import _apply_request_model_routing
+    from llm_routing import resolve_call
+    from models import ContentRequest
+
+    personal.state["accounts"]["first"]["models"][0]["supported_reasoning_levels"] = ["max"]
+    request = ContentRequest(prompt="Write text", generator_model="chatgpt/gpt-test",
+        qa_models=[], qa_layers=[], gran_sabio_fallback=False,
+        llm_routing={"calls": {"preflight.validate": {"model": "chatgpt/gpt-test"}}}, **effort_fields)
+    _apply_request_model_routing(request, request.model_fields_set)
+    assert request.reasoning_effort == effort_fields.get("reasoning_effort")
+    assert resolve_call("generation.json_retry", request=request).params.get("reasoning_effort") == request.reasoning_effort
+
+
+def test_subscription_routing_rejects_unknown_effort_in_old_catalog(personal):
+    from llm_routing import LLMRoutingError, resolve_call
+
+    with pytest.raises(LLMRoutingError, match="does not advertise reasoning_effort"):
+        resolve_call("generation.main", routing={"global": {
+            "model": "chatgpt/gpt-test", "params": {"reasoning_effort": "max"},
+        }})
+
+
+@pytest.mark.parametrize("override", ["per_model", "global_qa", "explicit_null", "explicit_level"])
+def test_subscription_qa_effort_overrides_are_applied_before_validation(personal, override):
+    from core.generation_routes import _apply_request_model_routing
+    from models import ContentRequest, normalize_qa_models_config
+
+    personal.state["accounts"]["first"]["models"] = [
+        {"slug": "gpt-test", "visibility": "list", "supported_reasoning_levels": ["max"]},
+        {"slug": "reviewer", "visibility": "list", "supported_reasoning_levels": ["low"]},
+    ]
+    model = "chatgpt/reviewer"
+    fields = {"qa_models": [model]}
+    if override == "per_model":
+        fields["qa_models_config"] = {model: {"reasoning_effort": "low"}}
+    elif override == "global_qa":
+        fields["qa_global_config"] = {"reasoning_effort": "low"}
+    else:
+        fields["qa_models"] = [{"model": model, "reasoning_effort": None if override == "explicit_null" else "low"}]
+    request = ContentRequest(prompt="Write text", auto_qa={"enabled": True, "rigor": "light"},
+        llm_routing={"global": {"model": "chatgpt/gpt-test", "params": {"reasoning_effort": "max"}}}, **fields)
+    _apply_request_model_routing(request, request.model_fields_set)
+    actual = normalize_qa_models_config(request.qa_models, request.qa_global_config, request.qa_models_config)
+    assert actual[0].reasoning_effort == (None if override == "explicit_null" else "low")
+
+
+def test_subscription_invalid_top_level_effort_is_rejected_during_routing(personal):
+    from core.generation_routes import _apply_request_model_routing
+    from llm_routing import LLMRoutingError
+    from models import ContentRequest
+
+    request = ContentRequest(prompt="Write text", reasoning_effort="max",
+        llm_routing={"global": {"model": "chatgpt/gpt-test"}})
+    with pytest.raises(LLMRoutingError, match="does not advertise reasoning_effort"):
+        _apply_request_model_routing(request, request.model_fields_set)
+
+
+def test_subscription_qa_routing_preserves_explicit_timeout(personal):
+    from core.generation_routes import _apply_request_model_routing
+    from models import ContentRequest
+
+    personal.state["accounts"]["first"]["models"][0]["supported_reasoning_levels"] = ["max"]
+    request = ContentRequest(prompt="Write text", auto_qa={"enabled": True},
+        qa_models=[{"model": "chatgpt/gpt-test", "timeout_seconds": 123}],
+        llm_routing={"global": {"model": "chatgpt/gpt-test", "params": {"reasoning_effort": "max"}}})
+    _apply_request_model_routing(request, request.model_fields_set)
+    assert request.qa_models[0].reasoning_effort == "max"
+    assert request.qa_models[0].timeout_seconds == 123
+
+
+@pytest.mark.parametrize("calls", [[], {"generation.json_retry": {"params": "invalid"}}])
+def test_subscription_invalid_routing_is_reported_as_routing_error(personal, calls):
+    from core.generation_routes import _apply_request_model_routing
+    from llm_routing import LLMRoutingError
+    from models import ContentRequest
+
+    request = ContentRequest(prompt="Write text", generator_model="chatgpt/gpt-test",
+        reasoning_effort="max", llm_routing={"calls": calls})
+    with pytest.raises(LLMRoutingError):
+        _apply_request_model_routing(request, request.model_fields_set)
+
+
+@pytest.mark.parametrize("retry_effort", [None, "low"])
+def test_subscription_json_retry_respects_explicit_call_override(personal, retry_effort):
+    from core.generation_routes import _apply_request_model_routing
+    from llm_routing import resolve_call
+    from models import ContentRequest
+
+    personal.state["accounts"]["first"]["models"][0]["supported_reasoning_levels"] = ["low", "max"]
+    request = ContentRequest(prompt="Write text", generator_model="chatgpt/gpt-test", reasoning_effort="max",
+        llm_routing={"global": {"model": "chatgpt/gpt-test", "params": {"reasoning_effort": "max"}},
+                     "calls": {"generation.json_retry": {"params": {"reasoning_effort": retry_effort}}}})
+    _apply_request_model_routing(request, request.model_fields_set)
+    route = resolve_call("generation.json_retry", request=request)
+    assert route.params.get("reasoning_effort", request.reasoning_effort) == retry_effort
 
 
 @pytest.mark.parametrize("active_feature", [None, "qa", "auto_qa", "fallback"])

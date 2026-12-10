@@ -6296,6 +6296,7 @@ async def _generate_smart_edits(
                     **shared_context_call_kwargs(request),
                     model=edit_model,
                     temperature=edit_temperature,
+                    llm_routing=getattr(request, "_llm_routing", None),
                     preserve_length=True,
                     usage_callback=usage_callback,
                     cancellation_token=cancellation_token,

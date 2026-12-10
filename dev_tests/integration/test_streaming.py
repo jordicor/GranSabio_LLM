@@ -2,59 +2,69 @@
 Integration tests for SSE streaming endpoints.
 
 Tests the Server-Sent Events (SSE) streaming functionality:
-- Content streaming by session
+- Content streaming by session (including cancelled sessions and retired route)
 - Phase-specific streaming (generation, QA, preflight, Gran Sabio)
-- Project-level unified streaming
-- Error handling during streaming
-
-Note: SSE streams keep connections open indefinitely. Tests verify
-initial response headers and status codes without waiting for content.
+- Project-level unified streaming and phase filtering
 """
 
-import threading
+import asyncio
+from typing import Any
 from unittest.mock import Mock
+from uuid import uuid4
 
-from core.app_state import active_sessions
+import httpx
+import pytest
+
+import json_utils as json
+from content_events import ContentStatus, SessionPhase
+from core.app_state import active_sessions, publish_project_phase_chunk
+from core.cancellation import cancellation_registry
 from models import GenerationStatus
+from services.project_stream import VALID_PHASES
 
 # Note: Fixtures inherited from conftest.py:
 # - bypass_ip_filter (autouse)
 # - base_test_client
-# - valid_generation_request
 
 
-# ============================================================================
-# Helper for streaming tests
-# ============================================================================
+def _parse_sse_events(body: str) -> list[dict[str, Any]]:
+    """Decode JSON payloads from SSE ``data:`` lines."""
+    return [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
 
-def stream_with_timeout(client, method, url, timeout_seconds=2, **kwargs):
-    """
-    Execute a streaming request with a timeout.
 
-    Returns (status_code, headers) tuple without waiting for full response.
-    """
-    result = {"status_code": None, "headers": None, "error": None}
+async def _project_events(project_id: str, *, phases: str | None = None) -> list[dict[str, Any]]:
+    """Publish a finite sequence after the real HTTP stream sends its greeting."""
+    from main import app
 
-    def do_request():
-        try:
-            with client.stream(method, url, **kwargs) as response:
-                result["status_code"] = response.status_code
-                result["headers"] = dict(response.headers)
-        except Exception as e:
-            result["error"] = str(e)
+    epoch = await cancellation_registry.begin_project_admission(project_id)
 
-    thread = threading.Thread(target=do_request)
-    thread.daemon = True
-    thread.start()
-    thread.join(timeout=timeout_seconds)
+    async def app_with_samples(scope, receive, send):
+        published = False
 
-    # If thread is still alive, we got the headers but stream is open (expected for SSE)
-    if thread.is_alive():
-        # Stream is open - this is expected behavior for SSE
-        # We can't get headers this way, so return None to indicate timeout
-        return None, None
+        async def send_then_publish(message):
+            nonlocal published
+            await send(message)
+            if published or not message.get("body"):
+                return
+            published = True
+            for phase in ("preflight", "generation"):
+                await publish_project_phase_chunk(
+                    project_id, phase, f"{phase} sample", project_epoch=epoch,
+                    content_status=ContentStatus.DRAFT, end_stream=phase == "generation",
+                )
 
-    return result["status_code"], result["headers"]
+        await app(scope, receive, send_then_publish)
+
+    try:
+        transport = httpx.ASGITransport(app=app_with_samples)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            params = {"phases": phases} if phases is not None else {}
+            response = await asyncio.wait_for(client.get(f"/stream/project/{project_id}", params=params), timeout=5)
+    finally:
+        await cancellation_registry.end_project_admission(project_id)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    return _parse_sse_events(response.text)
 
 
 # ============================================================================
@@ -102,6 +112,25 @@ class TestContentStreaming:
         mock_ai_service.generate_content_stream.assert_not_called()
         mock_ai_service.generate_content.assert_not_awaited()
 
+    def test_stream_cancelled_session_streams_saved_draft_and_closes(
+        self, base_test_client, monkeypatch
+    ):
+        """A cancelled session responds 200 SSE, emits its live draft, and terminates cleanly."""
+        session_id = f"cancelled-stream-{uuid4().hex}"
+        monkeypatch.setitem(active_sessions, session_id, {
+            "status": GenerationStatus.CANCELLED,
+            "partial_content": "Partial draft before cancellation.",
+            "last_generated_content": "",
+        })
+
+        response = base_test_client.get(f"/stream-content/{session_id}")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert response.headers["cache-control"] == "no-cache"
+        assert _parse_sse_events(response.text) == [
+            {"type": "chunk", "content": "Partial draft before cancellation."}
+        ]
+
 
 # ============================================================================
 # Phase-Specific Streaming Tests
@@ -146,6 +175,38 @@ class TestPhaseStreaming:
         response = base_test_client.get("/stream-gransabio/nonexistent-session-123")
         assert response.status_code == 404
 
+    def test_stream_generation_emits_phase_chunk(self, base_test_client, monkeypatch):
+        """GET /stream-generation/{session_id} streams the session's generation content."""
+        session_id = f"gen-stream-{uuid4().hex}"
+        monkeypatch.setitem(active_sessions, session_id, {
+            "status": GenerationStatus.COMPLETED,
+            "current_phase": SessionPhase.GENERATING,
+            "generation_content": "Live generation chunk.",
+        })
+
+        response = base_test_client.get(f"/stream-generation/{session_id}")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert _parse_sse_events(response.text) == [
+            {"type": "chunk", "content": "Live generation chunk."}
+        ]
+
+    def test_stream_qa_emits_phase_chunk(self, base_test_client, monkeypatch):
+        """GET /stream-qa/{session_id} streams the session's QA evaluation content."""
+        session_id = f"qa-stream-{uuid4().hex}"
+        monkeypatch.setitem(active_sessions, session_id, {
+            "status": GenerationStatus.COMPLETED,
+            "current_phase": SessionPhase.QA_EVALUATION,
+            "qa_content": "Live QA evaluation chunk.",
+        })
+
+        response = base_test_client.get(f"/stream-qa/{session_id}")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert _parse_sse_events(response.text) == [
+            {"type": "chunk", "content": "Live QA evaluation chunk."}
+        ]
+
 
 # ============================================================================
 # Project Unified Streaming Tests
@@ -176,126 +237,28 @@ class TestProjectStreaming:
         )
         assert response.status_code == 400
 
+    @pytest.mark.asyncio
+    async def test_stream_project_emits_connected_and_status_snapshot(self):
+        """GET /stream/project/{project_id} connects with all phases and emits status snapshot."""
+        project_id = f"stream-project-{uuid4().hex}"
+        events = await _project_events(project_id)
 
-# ============================================================================
-# Streaming Error Handling Tests
-# ============================================================================
+        assert events[0]["type"] == "connected"
+        assert events[0]["project_id"] == project_id
+        assert set(events[0]["subscribed_phases"]) == VALID_PHASES
+        assert events[1]["type"] == "status_snapshot"
+        assert events[1]["phase"] == "status"
+        assert events[1]["project"]["project_id"] == project_id
 
-class TestStreamingErrors:
-    """Tests for error handling during streaming."""
+    @pytest.mark.asyncio
+    async def test_stream_project_filters_requested_phases(self):
+        """GET /stream/project/{project_id}?phases=generation,qa only delivers requested phases."""
+        project_id = f"stream-phases-{uuid4().hex}"
+        events = await _project_events(project_id, phases="generation,qa")
 
-    def test_stream_cancelled_session_returns_200(self, base_test_client, valid_generation_request):
-        """
-        Given: Session that has been cancelled
-        When: GET /stream-content/{session_id}
-        Then: Returns 200 (stream available for cancelled sessions)
-        """
-        gen_response = base_test_client.post("/generate", json=valid_generation_request)
-        session_id = gen_response.json()["session_id"]
-
-        # Cancel the session
-        base_test_client.post(f"/stop/{session_id}")
-
-        # Use timeout helper for streaming check
-        status_code, headers = stream_with_timeout(
-            base_test_client, "GET", f"/stream-content/{session_id}", timeout_seconds=2
-        )
-
-        # Either we got a response or it timed out (stream opened successfully)
-        # Both are valid - stream opened means 200
-        if status_code is not None:
-            assert status_code == 200
-        # If None, stream is open which means 200 was returned
-
-
-# ============================================================================
-# Streaming Endpoint Existence Tests
-# ============================================================================
-
-class TestStreamingEndpointExists:
-    """Tests to verify streaming endpoints exist and respond correctly."""
-
-    def test_stream_content_endpoint_exists(self, base_test_client, valid_generation_request):
-        """
-        Given: Valid session
-        When: GET /stream-content/{session_id} (with immediate close)
-        Then: Endpoint exists and responds
-        """
-        gen_response = base_test_client.post("/generate", json=valid_generation_request)
-        session_id = gen_response.json()["session_id"]
-
-        # Verify endpoint exists by checking it doesn't return 404 or 405
-        status_code, _ = stream_with_timeout(
-            base_test_client, "GET", f"/stream-content/{session_id}", timeout_seconds=2
-        )
-        # If status_code is None, stream opened (success)
-        # If status_code is set, verify it's not 404/405
-        if status_code is not None:
-            assert status_code not in [404, 405]
-
-    def test_stream_generation_endpoint_exists(self, base_test_client, valid_generation_request):
-        """
-        Given: Valid session
-        When: GET /stream-generation/{session_id}
-        Then: Endpoint exists
-        """
-        gen_response = base_test_client.post("/generate", json=valid_generation_request)
-        session_id = gen_response.json()["session_id"]
-
-        status_code, _ = stream_with_timeout(
-            base_test_client, "GET", f"/stream-generation/{session_id}", timeout_seconds=2
-        )
-        if status_code is not None:
-            assert status_code not in [404, 405]
-
-    def test_stream_qa_endpoint_exists(self, base_test_client, valid_generation_request):
-        """
-        Given: Valid session
-        When: GET /stream-qa/{session_id}
-        Then: Endpoint exists
-        """
-        gen_response = base_test_client.post("/generate", json=valid_generation_request)
-        session_id = gen_response.json()["session_id"]
-
-        status_code, _ = stream_with_timeout(
-            base_test_client, "GET", f"/stream-qa/{session_id}", timeout_seconds=2
-        )
-        if status_code is not None:
-            assert status_code not in [404, 405]
-
-    def test_stream_project_endpoint_exists(self, base_test_client, valid_generation_request):
-        """
-        Given: Valid project
-        When: GET /stream/project/{project_id}
-        Then: Endpoint exists and accepts valid phases
-        """
-        valid_generation_request["project_id"] = "stream-test-project"
-        gen_response = base_test_client.post("/generate", json=valid_generation_request)
-        project_id = gen_response.json()["project_id"]
-
-        status_code, _ = stream_with_timeout(
-            base_test_client, "GET", f"/stream/project/{project_id}", timeout_seconds=2
-        )
-        if status_code is not None:
-            assert status_code not in [404, 405]
-
-    def test_stream_project_with_phases_parameter(self, base_test_client, valid_generation_request):
-        """
-        Given: Valid project and phases parameter
-        When: GET /stream/project/{project_id}?phases=generation,qa
-        Then: Accepts valid phases without error
-        """
-        valid_generation_request["project_id"] = "stream-phases-test"
-        gen_response = base_test_client.post("/generate", json=valid_generation_request)
-        project_id = gen_response.json()["project_id"]
-
-        status_code, _ = stream_with_timeout(
-            base_test_client,
-            "GET",
-            f"/stream/project/{project_id}",
-            timeout_seconds=2,
-            params={"phases": "generation,qa"}
-        )
-        if status_code is not None:
-            # Should not be 400 (valid phases)
-            assert status_code != 400
+        assert events[0]["type"] == "connected"
+        assert events[0]["subscribed_phases"] == ["generation", "qa"]
+        assert events[1]["phase"] == "generation"
+        assert events[1]["content"] == "generation sample"
+        assert all(event.get("phase") != "preflight" for event in events)
+        assert all(event.get("type") != "status_snapshot" for event in events)

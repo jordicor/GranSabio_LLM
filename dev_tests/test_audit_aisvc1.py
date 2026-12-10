@@ -694,7 +694,8 @@ async def test_gpt5_stream_init_error_logs_metadata_not_prompts(service, caplog)
     )
     assert secret_prompt not in error_text
     assert secret_system not in error_text
-    assert "OpenAI streaming error: 400 boom from provider" in error_text
+    assert "400 boom from provider" not in error_text
+    assert "OpenAI streaming error (RuntimeError)" in error_text
 
 
 @pytest.mark.asyncio

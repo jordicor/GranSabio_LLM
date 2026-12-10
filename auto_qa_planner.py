@@ -694,6 +694,7 @@ async def run_auto_qa_planning(
             model=route.model,
             temperature=resolve_temperature(route),
             max_tokens=auto_qa_max_tokens,
+            reasoning_effort=route.params.get("reasoning_effort"),
             system_prompt="Plan QA layers for Gran Sabio. Return strict JSON only.",
             content_type="json",
             json_output=True,

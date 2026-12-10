@@ -106,6 +106,11 @@ def test_gran_sabio_limits_count_inline_and_final_reviews_together():
     assert not _claim_gran_sabio_call(session, request)
     assert session["gran_sabio_escalation_count"] == 3
 
+    unlimited = SimpleNamespace(gran_sabio_call_limit_per_iteration=-1, gran_sabio_call_limit_per_session=-1)
+    unlimited_session = {"current_iteration": 1, "gran_sabio_escalation_count": 100}
+    assert _claim_gran_sabio_call(unlimited_session, unlimited)
+    assert unlimited_session["gran_sabio_escalation_count"] == 101
+
 
 async def test_feedback_writes_do_not_lose_concurrent_category_updates(tmp_path):
     database = FeedbackDatabase(str(tmp_path / "feedback.sqlite"))

@@ -1008,6 +1008,11 @@ class GranSabioInterface {
         }
 
         // Add reasoning effort parameter for supported models
+        if (requestData.generator_model?.startsWith('chatgpt/')) {
+            // An explicit null keeps Model default from inheriting API routing
+            // defaults when this request mixes subscription and API models.
+            requestData.reasoning_effort = null;
+        }
         const reasoningEffortGroup = document.getElementById('reasoningEffortGroup');
         if (reasoningEffortGroup && reasoningEffortGroup.style.display !== 'none') {
             const reasoningEffort = formData.get('reasoningEffort');
@@ -1041,6 +1046,9 @@ class GranSabioInterface {
         if (!model?.startsWith('chatgpt/')) return;
         // Reuse the engine's global routing override, including hidden checks.
         data.llm_routing = { global: { model } };
+        if (data.reasoning_effort) {
+            data.llm_routing.global.params = { reasoning_effort: data.reasoning_effort };
+        }
         data.qa_models = [model];
         data.gran_sabio_model = model;
         data.arbiter_model = model;
@@ -1964,6 +1972,28 @@ class GranSabioInterface {
         thinkingBudgetGroup.style.display = 'none';
         
         if (!selectedModel) return;
+
+        if (selectedModel.startsWith('chatgpt/')) {
+            const reasoning = this.qaModels?.find(model => model.key === selectedModel)?.reasoning_effort;
+            reasoningEffortSelect.innerHTML = '';
+            if (reasoning?.supported && reasoning.levels?.length) {
+                const defaultOption = document.createElement('option');
+                defaultOption.value = '';
+                defaultOption.textContent = reasoning.default ?
+                    `Model default (${reasoning.default})` : 'Model default';
+                reasoningEffortSelect.appendChild(defaultOption);
+                for (const level of reasoning.levels) {
+                    const option = document.createElement('option');
+                    option.value = level;
+                    option.textContent = level;
+                    reasoningEffortSelect.appendChild(option);
+                }
+                reasoningEffortSelect.value = '';
+                reasoningEffortGroup.style.display = 'block';
+            }
+            this.updateWordCountPreview();
+            return;
+        }
         
         // Check if the model supports reasoning_effort (GPT-5, O1, O3 models, except O1-mini)
         const supportsReasoningEffort = selectedModel.includes('gpt-5') || 

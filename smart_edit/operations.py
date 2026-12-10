@@ -709,7 +709,7 @@ class SmartTextEditor:
             resolved_provider_options: dict[str, Any] = {}
             resolved_endpoint_id: Optional[str] = None
         else:
-            route = resolve_call("smart_edit.apply", routing=llm_routing)
+            route = resolve_call(dispatch_call_id, routing=llm_routing)
             model = model or route.model
             route_params = route.params
             resolved_provider_options = getattr(route, "provider_options", {})

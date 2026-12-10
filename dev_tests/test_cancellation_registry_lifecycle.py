@@ -67,7 +67,10 @@ async def test_non_cancelled_project_runtime_is_removed_after_idle_ttl():
     session_id = "completed-session"
 
     epoch = await registry.begin_project_admission(project_id)
-    await registry.register_session(session_id, project_id, epoch)
+    try:
+        await registry.register_session(session_id, project_id, epoch)
+    finally:
+        await registry.end_project_admission(project_id)
     await registry.unregister_session(session_id)
 
     assert session_id not in registry._sessions

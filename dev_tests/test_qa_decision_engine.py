@@ -2,7 +2,12 @@
 
 from types import SimpleNamespace
 
-from core.qa_decision_engine import _check_minority_deal_breakers, _evaluate_layer_based_approval
+from core.qa_decision_engine import (
+    _check_50_50_tie_deal_breakers,
+    _check_majority_deal_breakers,
+    _check_minority_deal_breakers,
+    _evaluate_layer_based_approval,
+)
 from models import QAEvaluation, QALayer
 
 
@@ -192,24 +197,33 @@ def test_fast_global_fails_below_min_global_score():
     assert "global score 7.90 < 8.0" in result["reason"]
 
 
-def test_minority_deal_breaker_checker_excludes_50_50_ties():
-    """A 2/4 deal-breaker split belongs to tie handling, not minority handling."""
-    qa_results = {
-        "Accuracy": {
-            "model_a": _qa_eval(model="model_a", layer="Accuracy", deal_breaker=True),
-            "model_b": _qa_eval(model="model_b", layer="Accuracy", deal_breaker=True),
-            "model_c": _qa_eval(model="model_c", layer="Accuracy", deal_breaker=False),
-            "model_d": _qa_eval(model="model_d", layer="Accuracy", deal_breaker=False),
+def test_deal_breaker_checkers_distinguish_vote_splits():
+    """Classify no objections, a minority, an exact tie, and a majority."""
+    scenarios = [
+        # (total_models, deal_breaker_count, expect_minority, expect_tie, expect_majority)
+        (3, 0, False, False, False),
+        (3, 1, True, False, False),
+        (3, 2, False, False, True),
+        (4, 2, False, True, False),
+    ]
+
+    for total_models, db_count, expect_minority, expect_tie, expect_majority in scenarios:
+        models = [f"model_{idx}" for idx in range(total_models)]
+        qa_results = {
+            "Accuracy": {
+                model: _qa_eval(model=model, layer="Accuracy", deal_breaker=idx < db_count)
+                for idx, model in enumerate(models)
+            }
         }
-    }
 
-    result = _check_minority_deal_breakers(
-        qa_results,
-        ["model_a", "model_b", "model_c", "model_d"],
-    )
+        minority = _check_minority_deal_breakers(qa_results, models)
+        tie = _check_50_50_tie_deal_breakers(qa_results, models)
+        majority = _check_majority_deal_breakers(qa_results, models)
 
-    assert result["has_minority_deal_breakers"] is False
-    assert result["deal_breaker_count"] == 0
+        assert minority["has_minority_deal_breakers"] is expect_minority, (total_models, db_count)
+        assert minority["deal_breaker_count"] == (db_count if expect_minority else 0)
+        assert tie["has_50_50_ties"] is expect_tie, (total_models, db_count)
+        assert majority["has_majority_deal_breakers"] is expect_majority, (total_models, db_count)
 
 
 def test_majority_deal_breaker_blocks_when_collection_did_not_early_stop():
