@@ -325,6 +325,62 @@ async def test_evaluate_system_one_emits_usage(
     assert result.answers["decision"]["choice"] == "proceed"
     assert seen_usage[0]["provider"] == "typesafe"
     assert seen_usage[0]["input_tokens"] == 120
+    assert seen_usage[0]["model"] == "jev-latest"
+    assert seen_usage[0]["response_model"] == "jev-1.13.0"
+
+
+@pytest.mark.parametrize("score,probabilities,valid", [
+    # Shape captured from Jev 1.14 during the real VM canary. The mean of the
+    # independently rounded probabilities is .29; the returned score is .26.
+    (0.26, [0.90, 0.05, 0.0, 0.0, 0.01, 0.04], True),
+    (0.26, [0.89, 0.05, 0.0, 0.0, 0.01, 0.04], True),
+    (0.80, [0.90, 0.05, 0.0, 0.0, 0.01, 0.04], False),
+    (0.26, [0.70, 0.05, 0.0, 0.0, 0.01, 0.04], False),
+])
+async def test_score_rounding_preserves_the_provider_value(score, probabilities, valid):
+    questions = {"quality": {"type": "score", "instructions": "Rate fidelity",
+                             "criteria": [str(i) for i in range(6)]}}
+    payload = {"model": "jev-1.14.0", "answers": {"quality": {
+        "type": "score", "score": score, "legend": {str(i): str(i) for i in range(6)},
+        "probabilities": {str(i): p for i, p in enumerate(probabilities)}, "confidence": 0.81}},
+        "usage": {"input_tokens": 612, "output_tokens": 18}}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as http:
+        if valid:
+            result = await evaluate("synthetic evidence", questions, model="jev-latest", api_key="test-key", client=http)
+            assert result.answers["quality"] == payload["answers"]["quality"]
+        else:
+            with pytest.raises(TypeSafeResponseError) as caught:
+                await evaluate("synthetic evidence", questions, model="jev-latest", api_key="test-key", client=http)
+            assert caught.value.usage == payload["usage"]
+            assert caught.value.model == "jev-1.14.0"
+
+
+async def test_failed_legacy_answer_settles_valid_usage_once(ai_service_instance, monkeypatch, tmp_path):
+    import sqlite3
+    from decimal import Decimal
+
+    from config import config
+    from provider_budget import BudgetPolicy, ProviderBudget
+
+    monkeypatch.setattr(type(config), "get_model_info", lambda self, model, **kwargs: {
+        "provider": "typesafe", "model_id": "jev-latest", "api_key": "test-key"})
+    ledger = ProviderBudget(BudgetPolicy(path=tmp_path/'budget.sqlite', limit_usd=Decimal('1'),
+        model='openai/gpt-6-luna', input_usd_per_million=Decimal('.5'), output_usd_per_million=Decimal('1.8'),
+        max_input_tokens=32768, max_output_tokens=512, typesafe_model='jev-latest',
+        typesafe_input_usd_per_million=Decimal('.042'), typesafe_max_input_tokens=32768))
+    ai_service_instance.provider_budget = ledger
+    payload = _choice_payload()
+    payload['answers']['decision'] = {'type': 'refusal'}
+    events = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as http:
+        with pytest.raises(TypeSafeResponseError):
+            await ai_service_instance.evaluate_system_one('evidence', _choice_questions(), 'jev-latest',
+                                                         client=http, usage_callback=events.append)
+    assert len(events) == 1 and events[0]['status'] == 'failed'
+    assert events[0]['model'] == 'jev-latest' and events[0]['response_model'] == 'jev-1.13.0'
+    with sqlite3.connect(ledger.policy.path) as db:
+        assert db.execute('SELECT state, input_tokens, output_tokens, accounted_micro_usd FROM provider_attempts').fetchall() == [
+            ('settled', 120, 0, 6)]
 
 
 @pytest.mark.parametrize("raw_score, expected_score", [(0.0, 0.0), (4.1, 8.2), (5.0, 10.0)])
@@ -403,10 +459,10 @@ async def test_system_one_admits_complete_payload_before_http(
     monkeypatch.setattr(Config, "get_model_info", lambda _self, _model, **_kwargs: {
         "provider": "typesafe", "model_id": "jev-latest", "api_key": "test-key",
     })
-    state = "token " * 60000 if oversized_part == "state" else "short state"
+    state = "token " * 200000 if oversized_part == "state" else "short state"
     questions = _choice_questions()
     if oversized_part == "questions":
-        questions["decision"]["instructions"] = "token " * 60000
+        questions["decision"]["instructions"] = "token " * 200000
     http = AsyncMock(spec=httpx.AsyncClient)
     with pytest.raises(ContextBudgetExceeded):
         await ai_service_instance.evaluate_system_one(state, questions, "jev-latest", client=http)

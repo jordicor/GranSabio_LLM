@@ -621,7 +621,7 @@ async def test_late_join_snapshot_is_scoped_and_carries_the_visibility(monkeypat
     finally:
         await stream.aclose()
 
-    assert captured["include_content_snapshot"] is True
+    assert captured["include_content_snapshot"] is False
     assert captured["visibility"] == Visibility.CANONICAL
     assert snapshot["type"] == "status_snapshot"
     assert snapshot["session"]["session_id"] == session_id

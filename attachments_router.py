@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
 from collections import deque
 from time import monotonic
 from typing import Deque, Dict, Optional, Tuple
@@ -11,6 +12,7 @@ from typing import Deque, Dict, Optional, Tuple
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from pydantic import BaseModel, Field
 
+from ai_runtime.audio import AUDIO_MIME_FORMATS
 from config import config
 from core.security import get_client_ip
 from services.attachment_manager import (
@@ -270,7 +272,9 @@ async def upload_attachment_base64(
     try:
         data = AttachmentManager.decode_base64_payload(
             payload.content_base64,
-            max_decoded_size=manager.settings.max_size_bytes
+            max_decoded_size=(manager.settings.max_audio_size_bytes
+                if (payload.mime_type or mimetypes.guess_type(payload.filename)[0] or "").lower() in AUDIO_MIME_FORMATS
+                else manager.settings.max_size_bytes),
         )
         record = await manager.store_bytes(
             username=payload.username,

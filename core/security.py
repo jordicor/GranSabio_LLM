@@ -42,6 +42,7 @@ import hmac
 import ipaddress
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Set
 from urllib.parse import urlsplit
@@ -563,36 +564,47 @@ class RequestBodyLimitMiddleware:
             await _send_too_large(send, max_bytes)
             return
 
-        messages = []
-        received_bytes = 0
-        while True:
-            message = await receive()
-            messages.append(message)
-            if message.get("type") != "http.request":
-                break
-            received_bytes += len(message.get("body", b""))
-            if received_bytes > max_bytes:
-                await _send_too_large(send, max_bytes)
-                return
-            if not message.get("more_body", False):
-                break
+        # Uploads can exceed the ordinary document limit. Spool after 1 MiB
+        # instead of retaining the entire multipart/base64 request in RAM.
+        with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as body:
+            received_bytes = 0
+            disconnected = None
+            while True:
+                message = await receive()
+                if message.get("type") != "http.request":
+                    disconnected = message
+                    break
+                chunk = message.get("body", b"")
+                received_bytes += len(chunk)
+                if received_bytes > max_bytes:
+                    await _send_too_large(send, max_bytes)
+                    return
+                body.write(chunk)
+                if not message.get("more_body", False):
+                    break
+            body.seek(0)
+            finished = False
 
-        message_index = 0
+            async def replay_receive() -> dict:
+                nonlocal finished
+                if finished:
+                    return disconnected or {"type": "http.disconnect"}
+                chunk = body.read(65536)
+                more = body.tell() < received_bytes or disconnected is not None
+                if body.tell() == received_bytes and disconnected is not None:
+                    finished = True
+                    return {"type": "http.request", "body": chunk, "more_body": True}
+                finished = not more
+                if not chunk and disconnected:
+                    return disconnected
+                return {"type": "http.request", "body": chunk, "more_body": more}
 
-        async def replay_receive() -> dict:
-            nonlocal message_index
-            if message_index >= len(messages):
-                return {"type": "http.disconnect"}
-            message = messages[message_index]
-            message_index += 1
-            return message
-
-        await self.app(scope, replay_receive, send)
+            await self.app(scope, replay_receive, send)
 
     def _limit_for_scope(self, scope: Dict[str, Any]) -> int:
         path = str(scope.get("path") or "").rstrip("/")
         if scope.get("method") == "POST" and (
-            path == "/attachments" or path.startswith("/attachments/")
+            path in {"/attachments", "/attachments/base64"}
         ):
             return self.attachment_max_bytes
         return self.default_max_bytes

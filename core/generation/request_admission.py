@@ -33,6 +33,7 @@ from models import (
     PreflightResult,
     is_json_output_requested,
 )
+from services.decision_client import build_decision_budget, build_decision_evidence_budget, is_decision_model
 from token_counting import TextComponent, TokenCounter
 
 logger = logging.getLogger(__name__)
@@ -399,7 +400,7 @@ class TechnicalAdmissionResult:
 
 def _provider_for_model(model_name: str) -> str:
     try:
-        info = config.get_model_info(model_name)
+        info = config.get_model_info(model_name, require_api_key=False)
         if isinstance(info, dict):
             return str(info.get("provider") or "")
     except Exception:
@@ -455,6 +456,8 @@ def _qa_model_reserve(model_entry: Any) -> tuple[str, int, int]:
         model_name = str(getattr(model_entry, "model", model_entry))
         thinking = int(getattr(model_entry, "thinking_budget_tokens", None) or 0)
         requested_max = getattr(model_entry, "max_tokens", None)
+    if is_decision_model(model_name):
+        return model_name, 0, 0
     reserved = config.resolve_qa_max_tokens(model_name, requested_max) or 0
     return model_name, int(reserved), thinking
 
@@ -473,6 +476,7 @@ async def _build_receptors(
     preflight_image_info: Optional[Dict[str, Any]],
     alias_registry: Any,
     audio_tokens: int = 0,
+    context_documents: Optional[List[Dict[str, Any]]] = None,
 ) -> List[_ReceptorSpec]:
     """Build the guaranteed lower-bound receptors for all predictable calls."""
 
@@ -536,31 +540,37 @@ async def _build_receptors(
 
     # --- Preflight validator (only when the LLM preflight will actually run) ---
     if preflight_will_run and preflight_model:
-        pf_provider = _provider_for_model(preflight_model)
-        pf_components = [
-            TextComponent(name="preflight_system_prompt", text=config.PREFLIGHT_SYSTEM_PROMPT, kind="system"),
-            TextComponent(name="prompt", text=prompt, kind="message"),
-            TextComponent(name="payload_skeleton", text=_PREFLIGHT_SKELETON, kind="message"),
-        ]
-        if source_text:
-            pf_components.append(
-                TextComponent(name="source_text", text=source_text, kind="message")
+        if is_decision_model(preflight_model):
+            from preflight_validator import _build_system_one_preflight_questions, _build_validation_payload
+
+            pf_budget = build_decision_budget(
+                _build_validation_payload(request, image_info=preflight_image_info,
+                                          context_documents=context_documents, model_alias_registry=alias_registry),
+                _build_system_one_preflight_questions(request), preflight_model,
+                call_id="preflight.validate",
+                provider_options=getattr(getattr(request, "_preflight_route", None), "provider_options", None),
             )
-        pf_components = await counter.components(pf_components, pf_provider, preflight_model)
+        else:
+            pf_provider = _provider_for_model(preflight_model)
+            pf_components = [
+                TextComponent(name="preflight_system_prompt", text=config.PREFLIGHT_SYSTEM_PROMPT, kind="system"),
+                TextComponent(name="prompt", text=prompt, kind="message"),
+                TextComponent(name="payload_skeleton", text=_PREFLIGHT_SKELETON, kind="message"),
+            ]
+            if source_text:
+                pf_components.append(TextComponent(name="source_text", text=source_text, kind="message"))
+            pf_budget = RenderedCallBudget(
+                provider=pf_provider, model=preflight_model, call_id="preflight.validate",
+                components=await counter.components(pf_components, pf_provider, preflight_model),
+                reserved_output_tokens=int(preflight_max_tokens), content_type_hint="prose",
+            )
         receptors.append(
             _ReceptorSpec(
                 call_id="preflight.validate",
                 label=_preflight_public_label(alias_registry),
                 model=preflight_model,
                 mandatory=True,
-                budget=RenderedCallBudget(
-                    provider=pf_provider,
-                    model=preflight_model,
-                    call_id="preflight.validate",
-                    components=pf_components,
-                    reserved_output_tokens=int(preflight_max_tokens),
-                    content_type_hint="prose",
-                ),
+                budget=pf_budget,
             )
         )
 
@@ -601,16 +611,29 @@ async def _build_receptors(
         est_gen_tokens = _estimated_generated_tokens(request)
         for index, model_entry in enumerate(qa_models):
             model_name, reserved, thinking = _qa_model_reserve(model_entry)
+            typed = is_decision_model(model_name)
             provider = _provider_for_model(model_name)
-            guaranteed = [
-                TextComponent(name="qa_system_prompt", text=config.QA_SYSTEM_PROMPT_RAW, kind="system"),
-                TextComponent(name="prompt", text=prompt, kind="message"),
-            ]
-            if source_text:
-                guaranteed.append(
-                    TextComponent(name="source_text", text=source_text, kind="message")
-                )
-            guaranteed = await counter.components(guaranteed, provider, model_name)
+            if typed:
+                from qa_evaluation_service import QAEvaluationService
+
+                if request.qa_layers:
+                    typed_budget = QAEvaluationService.build_system_one_qa_admission_budget(
+                        request, model_name, provider_options=getattr(model_entry, "provider_options", None),
+                    )
+                else:
+                    typed_budget = build_decision_evidence_budget(
+                        {"original_prompt": prompt, "source_text": source_text, "shared_context": request.shared_context},
+                        model_name, provider_options=getattr(model_entry, "provider_options", None),
+                    )
+                guaranteed = typed_budget.components
+            else:
+                guaranteed = [
+                    TextComponent(name="qa_system_prompt", text=config.QA_SYSTEM_PROMPT_RAW, kind="system"),
+                    TextComponent(name="prompt", text=prompt, kind="message"),
+                ]
+                if source_text:
+                    guaranteed.append(TextComponent(name="source_text", text=source_text, kind="message"))
+                guaranteed = await counter.components(guaranteed, provider, model_name)
             if audio_tokens and any(layer.include_input_audio for layer in request.qa_layers or []):
                 guaranteed.append(PayloadComponent(name="audios", chars=0, tokens_estimate=audio_tokens, kind="audio"))
             worst_case_budget: Optional[RenderedCallBudget] = None
@@ -628,6 +651,7 @@ async def _build_receptors(
                     model=model_name,
                     call_id="qa.evaluate_layer",
                     components=worst_case_components,
+                    framing="decision" if typed else "chat",
                     reserved_output_tokens=reserved,
                     thinking_budget_tokens=thinking,
                     content_type_hint="prose",
@@ -643,6 +667,7 @@ async def _build_receptors(
                         model=model_name,
                         call_id="qa.evaluate_layer",
                         components=guaranteed,
+                        framing="decision" if typed else "chat",
                         reserved_output_tokens=reserved,
                         thinking_budget_tokens=thinking,
                         content_type_hint="prose",
@@ -653,6 +678,8 @@ async def _build_receptors(
 
     if request.shared_context:
         for spec in receptors:
+            if (is_decision_model(spec.model) and spec.call_id in {"preflight.validate", "qa.evaluate_layer"}):
+                continue
             component, = await counter.components(
                 [TextComponent(name="shared_context", text=request.shared_context)],
                 spec.budget.provider, spec.model,
@@ -685,6 +712,7 @@ async def run_technical_context_admission(
     auto_qa_max_tokens: int = _AUTO_QA_DEFAULT_MAX_TOKENS,
     context_documents_total_bytes: int = 0,
     audio_tokens: int = 0,
+    context_documents: Optional[List[Dict[str, Any]]] = None,
 ) -> TechnicalAdmissionResult:
     """Early, pre-session, pre-LLM technical context admission (barrier 1).
 
@@ -713,6 +741,7 @@ async def run_technical_context_admission(
         preflight_image_info=preflight_image_info,
         alias_registry=alias_registry,
         audio_tokens=audio_tokens,
+        context_documents=context_documents,
     )
 
     mode = context_budget.resolve_admission_mode()

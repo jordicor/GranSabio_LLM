@@ -67,6 +67,19 @@ test('the catalog pricing block survives the UI normalization unchanged', () => 
         { input_per_million: 0.08, output_per_million: 0.3 });
 });
 
+test('decision aliases keep catalog identity, wire ID and per-request fees through selection', () => {
+    const { normalizeModel } = loadHelpers();
+    const alias = normalizeModel({ key: 'judge-decisions', model_id: 'judge', provider: 'openrouter',
+        pricing: { per_request: 0.000001 }, decision_api: { protocol: 'systemone' } });
+    const chat = normalizeModel({ key: 'judge', model_id: 'judge', provider: 'openrouter' });
+    assert.equal(alias.id, 'judge-decisions');
+    assert.notEqual(alias.id, chat.id);
+    assert.equal(alias.model_id, chat.model_id);
+    assert.equal(alias.raw.decision_api.protocol, 'systemone');
+    assert.equal(alias.pricing.per_request, 0.000001);
+    assert.equal(normalizeModel({ pricing: { per_request: null } }).pricing.per_request, null);
+});
+
 test('an unlisted rate stays absent instead of becoming a free rate', () => {
     const { normalizePricing } = loadHelpers();
     // Router models priced per routed request have no catalog rate at all.

@@ -252,8 +252,13 @@ def test_curated_wins_over_legacy_flat_fields():
     assert result["output_accounting"] == "within_total"
 
 
-def test_alias_resolves_to_curated_entry():
-    # 'claude-sonnet' is an alias for the curated 'claude-sonnet-4-6'.
+def test_alias_resolves_to_curated_entry(monkeypatch):
+    monkeypatch.setattr(config, "model_specs", {
+        "aliases": {"claude-sonnet": "claude-sonnet-4-6"},
+        "model_specifications": {"anthropic": {
+            "claude-sonnet-4-6": {"model_id": "claude-sonnet-4-6"},
+        }},
+    })
     result = config.get_model_token_limits("claude-sonnet")
     assert result is not None
     assert result["provenance"] == "manual_curated"

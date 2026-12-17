@@ -35,16 +35,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import context_budget
 import llm_routing
-from ai_service import _with_default_system_context
+from ai_service import AIService, _with_default_system_context
 from arbiter import ARBITER_SYSTEM_PROMPT, ARBITER_USER_PROMPT_TEMPLATE
 from config import config
 from context_budget import PREFLIGHT_VALIDATOR_SKELETON
 from models import ContentRequest, QAModelConfig, normalize_qa_models_config
 from phrase_frequency_config import is_phrase_frequency_active
+from services.decision_client import build_decision_budget, is_decision_model
 from services.typesafe_client import (
     TypeSafeConfigurationError,
-    build_system_one_budget,
-    is_typesafe_provider,
     validate_questions,
 )
 from token_counting import TextComponent, TokenCounter
@@ -272,6 +271,8 @@ def _resolve_capacity(model_name: str) -> ModelCapacity:
 
     max_input = _positive(limits.get("max_input_tokens"))
     max_output = _positive(limits.get("max_output_tokens"))
+    if type(limits.get("max_output_tokens")) is int and limits["max_output_tokens"] == 0:
+        max_output = 0
     total_context = _positive(limits.get("max_total_context_tokens"))
     context_window = total_context or max_input
     if context_window is None or (max_output is None and total_context is None):
@@ -544,6 +545,7 @@ class RuntimeRoute:
 
     model: str
     params: Dict[str, Any]
+    provider_options: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -645,7 +647,8 @@ def _runtime_route(resolution: Any, call_id: str) -> RuntimeRoute:
         raise MalformedRequest(
             f"runtime LLM routing returned invalid params for {call_id!r}"
         )
-    return RuntimeRoute(model=model, params=dict(params))
+    return RuntimeRoute(model=model, params=dict(params),
+                        provider_options=dict(getattr(resolution, "provider_options", {}) or {}))
 
 
 def _qa_model_from_runtime_route(entry: Any) -> QAModelConfig:
@@ -834,6 +837,7 @@ def _normalized_qa_models(
                 "max_tokens": int(resolved_max_tokens or 0),
                 "reasoning_effort": model_config.reasoning_effort,
                 "thinking_budget_tokens": model_config.thinking_budget_tokens,
+                "provider_options": model_config.provider_options,
             }
         )
     return normalized
@@ -918,26 +922,18 @@ def _semantic_qa_is_explicit(request: ContentRequest) -> bool:
 
 def _system_one_qa_components(
     model: str, request: ContentRequest,
+    provider_options: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[str, str, str]]:
     """Size the largest typed QA call, including its full evidence and questions."""
 
     from qa_evaluation_service import QAEvaluationService
 
-    budgets = []
-    for layer in request.qa_layers:
-        state, questions = QAEvaluationService.build_system_one_qa_payload(
-            content="",
-            criteria=layer.criteria,
-            layer_name=layer.name,
-            min_score=layer.min_score,
-            deal_breaker_criteria=layer.deal_breaker_criteria,
-            original_request=request,
-            edit_history=" " * _ATTEMPT_EXCERPT_ALLOWANCE_CHARS,
-        )
-        budgets.append(build_system_one_budget(state, questions, model))
     # QA runs each layer separately. Summing them would count the complete source
     # once per layer and needlessly reject requests that fit every actual call.
-    largest = max(budgets, key=lambda item: sum(c.tokens_estimate for c in item.components))
+    largest = QAEvaluationService.build_system_one_qa_admission_budget(
+        request, model, provider_options=provider_options,
+        edit_history=" " * _ATTEMPT_EXCERPT_ALLOWANCE_CHARS,
+    )
     return [(item.name, item.text or "", "json") for item in largest.components]
 
 
@@ -956,9 +952,23 @@ def _build_participant_specs(payload: Dict[str, Any]) -> List[ParticipantSpec]:
         if "state" not in payload:
             raise MalformedRequest("state is required")
         try:
+            endpoint_id = payload.get("endpoint_id")
+            if endpoint_id is not None:
+                if not isinstance(endpoint_id, str) or not endpoint_id.strip():
+                    raise MalformedRequest("endpoint_id must be a non-empty string")
+                endpoint_id = endpoint_id.strip()
+                model, info = llm_routing._validate_known_model_for_endpoint(
+                    model, "systemone.evaluate", config, endpoint_id,
+                )
+                if info.get("provider") not in {"ollama", "llamacpp", "openai_compatible"}:
+                    raise MalformedRequest("A remote decision model cannot use a local endpoint.")
+                endpoint = llm_routing.build_local_endpoint_registry(config).get(endpoint_id)
+                if not AIService._endpoint_accepts_local_provider(endpoint, info["provider"]):
+                    raise MalformedRequest("Decision provider and local endpoint adapter do not match.")
             questions = validate_questions(payload.get("questions"))
-            budget = build_system_one_budget(payload["state"], questions, model)
-        except TypeSafeConfigurationError as exc:
+            budget = build_decision_budget(payload["state"], questions, model,
+                                           provider_options=payload.get("provider_options"))
+        except (TypeSafeConfigurationError, RuntimeError, llm_routing.LLMRoutingError) as exc:
             raise MalformedRequest(str(exc)) from exc
         return [ParticipantSpec(
             participant="system_one",
@@ -1086,9 +1096,9 @@ def _build_participant_specs(payload: Dict[str, Any]) -> List[ParticipantSpec]:
         except Exception:
             # Unknown catalog entries retain the ordinary structured capacity rejection.
             qa_info = {}
-        system_one = is_typesafe_provider(str(qa_info.get("provider") or ""))
+        system_one = is_decision_model(qa_info)
         if system_one:
-            qa_components = _system_one_qa_components(qa["model"], runtime_request)
+            qa_components = _system_one_qa_components(qa["model"], runtime_request, qa.get("provider_options"))
         qa_receives = bool(qa_contract and qa_contract.receives_generated_candidate)
         specs.append(
             ParticipantSpec(
@@ -1261,11 +1271,12 @@ def _build_participant_specs(payload: Dict[str, Any]) -> List[ParticipantSpec]:
 
     # --- Prompt preflight validator (always accounted, worst-case path) ---
     preflight_contract = _role_contract(contracts, "prompt_preflight")
+    typed_preflight = is_decision_model(runtime_routing.preflight.model)
     preflight_output_tokens = _runtime_role_output_tokens(
         runtime_routing.preflight,
         preflight_contract,
         call_id="preflight.validate",
-    )
+    ) if not typed_preflight else 0
     (
         preflight_reasoning_effort,
         preflight_thinking_budget,
@@ -1274,7 +1285,7 @@ def _build_participant_specs(payload: Dict[str, Any]) -> List[ParticipantSpec]:
         runtime_routing.preflight,
         preflight_contract,
         call_id="preflight.validate",
-    )
+    ) if not typed_preflight else (None, None, 0)
     pf_components: List[Tuple[str, str, str]] = [
         ("preflight_system_prompt", str(config.PREFLIGHT_SYSTEM_PROMPT), "prose"),
         ("payload_skeleton", PREFLIGHT_VALIDATOR_SKELETON, "prose"),
@@ -1283,6 +1294,16 @@ def _build_participant_specs(payload: Dict[str, Any]) -> List[ParticipantSpec]:
     ]
     if source_text:
         pf_components.append(("source_text", source_text, "prose"))
+    if typed_preflight:
+        from preflight_validator import _build_system_one_preflight_questions, _build_validation_payload
+
+        budget = build_decision_budget(
+            _build_validation_payload(runtime_request),
+            _build_system_one_preflight_questions(runtime_request),
+            runtime_routing.preflight.model,
+            provider_options=runtime_routing.preflight.provider_options,
+        )
+        pf_components = [(item.name, item.text or "", "json") for item in budget.components]
     specs.append(
         ParticipantSpec(
             participant="preflight:validator",
@@ -1295,6 +1316,7 @@ def _build_participant_specs(payload: Dict[str, Any]) -> List[ParticipantSpec]:
             fixed_components=tuple(pf_components),
             requested_reasoning_effort=preflight_reasoning_effort,
             requested_thinking_budget_tokens=preflight_thinking_budget,
+            call_kind="system_one" if typed_preflight else "chat",
         )
     )
 

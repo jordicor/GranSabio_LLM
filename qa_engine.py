@@ -61,7 +61,7 @@ from qa_scheduler import (
     QASchedulerUnavailableError,
 )
 from request_timeouts import coerce_timeout_seconds, resolve_request_timeout
-from services.typesafe_client import build_system_one_budget, is_typesafe_provider
+from services.decision_client import DecisionConfigurationError, build_decision_budget, is_decision_model
 from usage_tracking import UsageTracker
 
 logger = logging.getLogger(__name__)
@@ -437,6 +437,10 @@ class QAEngine:
         else:
             model_config = model
 
+        if is_decision_model(model_config.model) and (
+            (input_images and layer.include_input_images) or (input_audios and layer.include_input_audio)
+        ):
+            raise DecisionConfigurationError("Decision QA currently accepts text evidence only.")
         audios_for_eval = input_audios if layer.include_input_audio else None
         if layer.include_input_audio:
             from ai_runtime.audio import AudioInputError, validate_audio_model
@@ -2352,7 +2356,7 @@ Source QA layers:
 
         def _provider_for(model_name: str) -> str:
             try:
-                info = config.get_model_info(model_name)
+                info = config.get_model_info(model_name, require_api_key=False)
                 provider = info.get("provider") if isinstance(info, dict) else None
                 return str(provider) if provider else ""
             except Exception:
@@ -2389,6 +2393,8 @@ Source QA layers:
                 else QAModelConfig(model=model_name)
             )
             provider = _provider_for(model_name)
+            if is_decision_model(model_name) and (layer_images or layer_audios):
+                raise DecisionConfigurationError("Decision QA currently accepts text evidence only.")
             if layer.include_input_audio:
                 from ai_runtime.audio import AudioInputError, estimate_audio_tokens, validate_audio_model
 
@@ -2402,7 +2408,7 @@ Source QA layers:
                 labels.append(model_alias_registry.qa_alias(slot.index))
             else:
                 labels.append(f"Evaluator {slot.index + 1}")
-            if is_typesafe_provider(provider):
+            if is_decision_model(model_name):
                 if system_one_payload is None:
                     system_one_payload = QAEvaluationService.build_system_one_qa_payload(
                         content=content,
@@ -2414,8 +2420,9 @@ Source QA layers:
                         edit_history=edit_history,
                     )
                 state, questions = system_one_payload
-                budgets.append(build_system_one_budget(
+                budgets.append(build_decision_budget(
                     state, questions, model_name, call_id="qa.evaluate_layer",
+                    provider_options=model_config.provider_options,
                 ))
                 continue
             if rendered is None:

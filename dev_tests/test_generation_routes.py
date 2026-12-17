@@ -158,6 +158,8 @@ async def test_status_and_result_surface_provider_error_payload():
             "status": GenerationStatus.FAILED,
             "current_iteration": 1,
             "max_iterations": 1,
+            "iterations": [{"iteration": 1}, {"iteration": "Gran Sabio"}],
+            "gran_sabio_supervisor": {"health_state": "degraded", "supervisor_flags": []},
             "verbose_log": [],
             "created_at": datetime.utcnow(),
             "final_result": final_result,
@@ -171,6 +173,8 @@ async def test_status_and_result_surface_provider_error_payload():
         await pop_session(session_id)
 
     assert status_payload["status"] == "failed"
+    assert status_payload["completed_review_count"] == 2
+    assert status_payload["gran_sabio_supervisor"]["health_state"] == "degraded"
     assert status_payload["error_type"] == "provider_error"
     assert status_payload["error_code"] == "quota_exhausted"
     assert status_payload["provider_error"]["provider_error_code"] == "insufficient_quota"

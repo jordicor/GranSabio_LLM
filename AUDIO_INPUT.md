@@ -103,6 +103,7 @@ evidence preserves previous declarations and curated format restrictions.
 | Engine transport | Accepted containers |
 | --- | --- |
 | OpenAI Chat Completions audio models | WAV (PCM), MP3 |
+| Native OpenAI Responses (Astra 6.3, with catalog audio support) | WAV (PCM), MP3, M4A, OGG |
 | Native Gemini | WAV (PCM), MP3, FLAC, OGG/Opus, M4A, AAC, AIFF |
 | OpenRouter Chat Completions | Same locally recognized formats, subject to the selected model/provider |
 
@@ -116,6 +117,16 @@ endpoints or asynchronous Batch jobs. Ordinary OpenRouter `:batch` routes reject
 inline audio even when the underlying model advertises audio input. Native Gemini
 Batch needs a separate asynchronous job lifecycle; choosing an audio model does
 not enable it. Existing text-only provider spend policies continue to reject audio.
+An installation with a shared provider ledger can explicitly authorize native
+OpenAI/Gemini models through `PROVIDER_BUDGET_NATIVE_MODELS_JSON`. Each entry has
+`provider` (`openai` or `gemini`), `model`, `input_usd_per_million`,
+`output_usd_per_million`, `max_input_tokens` and `max_output_tokens`. Tariffs are
+conservative ceilings covering the permitted pricing modes, not invoice costs.
+Activation requires an offline policy transition on the existing ledger; it does
+not create a second balance or erase previous attempts. Native SDK retries are
+disabled and each engine retry reserves separately. Missing terminal usage
+retains the reservation. OpenAI uses explicit standard service tier; paid tools
+and unsupported modalities remain outside this bounded policy.
 
 ## QA and regeneration
 
@@ -133,11 +144,25 @@ Long Text execution mode does not currently accept audio.
 ## Limits, usage and failures
 
 At most five audio references are accepted, also subject to
-`ATTACHMENTS.max_files_per_request`. Existing attachment size/storage/rate limits
-apply. The combined raw audio bytes per generation must fit
-`ATTACHMENTS.max_size_bytes` (10 MiB by default). Larger recordings must be split
-by the caller. The engine checks file identity, MIME/container, SHA-256 and
+`ATTACHMENTS.max_files_per_request`. Existing storage/rate limits apply.
+Each audio upload and the combined source audio bytes per generation must fit
+`ATTACHMENTS.max_audio_size_bytes` (100 MiB by default), configurable with
+`ATTACHMENTS_MAX_AUDIO_SIZE_BYTES`. Ordinary documents retain their 10 MiB limit.
+The HTTP upload guard allows encoded audio plus framing and spools bodies over
+1 MiB to temporary storage; a declared audio MIME never bypasses container validation.
+The engine checks file identity, MIME/container, SHA-256 and
 duration locally; it does not trust caller-supplied duration.
+
+Provider limits also apply. Native Responses currently allows up to 20 minutes
+and a 50 MiB encoded data URL per recording, with a 64 MiB **decoded** request
+limit enforced by OpenAI. Compressed file size does not measure decoded size.
+Gemini inline requests allow 20 MB for text, encoded media and configuration
+combined, and up to 9.5 hours of audio. The engine bounds serialized inline
+payloads before dispatch. These transports do not use a remote Files API.
+For songs, caller-prepared MP3/OGG copies usually fit without trimming; the
+engine sends the supplied bytes without transcoding or normalization.
+See [OpenAI audio limits](https://developers.openai.com/api/docs/guides/audio-understanding)
+and [Gemini audio limits](https://aistudio.google.com/docs/audio).
 
 Context admission reserves a conservative 50 tokens per second of audio plus
 the ordinary text/output budget. This is an admission estimate, not measured

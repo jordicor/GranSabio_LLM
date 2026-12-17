@@ -301,28 +301,52 @@
       "enabled": false
     },
     "jev-latest": {
-      "max_input_tokens": 32000,
+      "max_input_tokens": 262144,
       "max_output_tokens": 256,
-      "max_total_context_tokens": 32000,
+      "max_total_context_tokens": 262144,
       "output_accounting": "separate",
       "reasoning_accounting": "within_output",
       "provider": "typesafe",
       "source": "https://docs.typesafe.ai/models",
-      "verified_at": "2026-09-17",
+      "verified_at": "2026-12-15",
       "provenance": "manual_curated",
-      "note": "TypeSafe System One alias. Input-priced; does not generate chat text."
+      "note": "Jev 1.14 alias. Default caps: 64k per request / 32k per question. Extended context requires the automatic TypeSafe-Danger-Zone-Long-Context header; same input tariff. Typed answers do not reserve generated prose."
     },
     "jev-1.13.0": {
-      "max_input_tokens": 32000,
+      "max_input_tokens": 262144,
       "max_output_tokens": 256,
-      "max_total_context_tokens": 32000,
+      "max_total_context_tokens": 262144,
       "output_accounting": "separate",
       "reasoning_accounting": "within_output",
       "provider": "typesafe",
       "source": "https://docs.typesafe.ai/models",
-      "verified_at": "2026-09-17",
+      "verified_at": "2026-12-15",
       "provenance": "manual_curated",
-      "note": "TypeSafe System One Jev 1.13. Input-priced; does not generate chat text."
+      "note": "Default caps: 64k per request / 32k per question. Extended context requires the automatic TypeSafe-Danger-Zone-Long-Context header; same input tariff. Typed answers do not reserve generated prose."
+    },
+    "jev-1.14.0": {
+      "max_input_tokens": 262144,
+      "max_output_tokens": 256,
+      "max_total_context_tokens": 262144,
+      "output_accounting": "separate",
+      "reasoning_accounting": "within_output",
+      "provider": "typesafe",
+      "source": "https://docs.typesafe.ai/models",
+      "verified_at": "2026-12-15",
+      "provenance": "manual_curated",
+      "note": "Default caps: 64k per request / 32k per question. Extended context requires the automatic TypeSafe-Danger-Zone-Long-Context header; same input tariff. Typed answers do not reserve generated prose."
+    },
+    "jev-1.16.0": {
+      "max_input_tokens": 262144,
+      "max_output_tokens": 256,
+      "max_total_context_tokens": 262144,
+      "output_accounting": "separate",
+      "reasoning_accounting": "within_output",
+      "provider": "typesafe",
+      "source": "https://docs.typesafe.ai/models",
+      "verified_at": "2026-12-17",
+      "provenance": "manual_curated",
+      "note": "Default caps: 64k per request / 32k per question. Extended context requires the automatic TypeSafe-Danger-Zone-Long-Context header; same input tariff. Typed answers do not reserve generated prose."
     },
     "gpt-6-luna": {
       "max_input_tokens": 922000,
@@ -404,6 +428,97 @@
       "verified_at": "2026-10-05",
       "provenance": "manual_curated",
       "note": "Reasoning tokens share the output allowance. Tool calling requires Responses; reasoning effort none is not supported."
+    },
+    "gpt-6.2-sol": {
+      "max_input_tokens": 922000,
+      "max_output_tokens": 128000,
+      "max_total_context_tokens": 1050000,
+      "output_accounting": "within_total",
+      "reasoning_accounting": "within_output",
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "verified_at": "2026-12-15",
+      "provenance": "manual_curated"
+    },
+    "gpt-6.2-astra": {
+      "max_input_tokens": 922000,
+      "max_output_tokens": 128000,
+      "max_total_context_tokens": 1050000,
+      "output_accounting": "within_total",
+      "reasoning_accounting": "within_output",
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "verified_at": "2026-12-15",
+      "provenance": "manual_curated"
+    },
+    "gpt-6.3-astra": {
+      "max_input_tokens": 922000,
+      "max_output_tokens": 128000,
+      "max_total_context_tokens": 1050000,
+      "output_accounting": "within_total",
+      "reasoning_accounting": "within_output",
+      "provider": "openai",
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "verified_at": "2026-12-15",
+      "provenance": "manual_curated"
+    },
+    "gemini-4-argon": {
+      "max_input_tokens": 1048576,
+      "max_output_tokens": 32768,
+      "max_total_context_tokens": 1048576,
+      "output_accounting": "within_total",
+      "reasoning_accounting": "within_output",
+      "provider": "google",
+      "source": "https://aistudio.google.com/docs/models/gemini-4-argon",
+      "verified_at": "2026-12-15",
+      "provenance": "manual_curated",
+      "note": "The Models API advertises 32,768 output tokens for generateContent. Keep this tighter cap within the unified window. Since 2026-12-15 Google routes this deprecated ID to Gemini 4 Carbon."
+    },
+    "gemini-4-carbon": {
+      "max_input_tokens": 1048576,
+      "max_output_tokens": 32768,
+      "max_total_context_tokens": 1048576,
+      "output_accounting": "within_total",
+      "reasoning_accounting": "within_output",
+      "provider": "google",
+      "source": "https://aistudio.google.com/docs/models/gemini-4-carbon",
+      "verified_at": "2026-12-15",
+      "provenance": "manual_curated",
+      "note": "The Models API advertises 32,768 output tokens for generateContent. Keep this tighter cap within the unified window."
+    },
+    "gemini-4-hydrogen": {
+      "max_input_tokens": 1048576,
+      "max_output_tokens": 65536,
+      "max_total_context_tokens": 1048576,
+      "output_accounting": "within_total",
+      "reasoning_accounting": "within_output",
+      "provider": "google",
+      "source": "https://aistudio.google.com/docs/models/gemini-4-hydrogen",
+      "verified_at": "2026-12-15",
+      "provenance": "manual_curated"
+    },
+    "gemini-4-neon": {
+      "max_input_tokens": 1048576,
+      "max_output_tokens": 65536,
+      "max_total_context_tokens": 1048576,
+      "output_accounting": "within_total",
+      "reasoning_accounting": "within_output",
+      "provider": "google",
+      "source": "https://aistudio.google.com/docs/models/gemini-4-neon",
+      "verified_at": "2026-12-15",
+      "provenance": "manual_curated"
+    },
+    "gemini-decision-2": {
+      "capabilities": ["decision"],
+      "max_input_tokens": 262144,
+      "max_output_tokens": 0,
+      "max_total_context_tokens": 262144,
+      "output_accounting": "within_total",
+      "reasoning_accounting": "within_output",
+      "provider": "google",
+      "source": "https://aistudio.google.com/docs/models/gemini-decision-2",
+      "verified_at": "2026-12-15",
+      "provenance": "manual_curated"
     },
     "openai/gpt-6-luna": {
       "max_input_tokens": 922000,

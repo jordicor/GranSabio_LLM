@@ -532,6 +532,7 @@ async def test_synced_vision_controls_the_actual_fourteen_image_admission(servic
     remote = await service.fetch_remote_models("anthropic")
     service.sync_provider("anthropic", remote["models"])
     monkeypatch.setattr(config, "model_specs", service.load_specs())
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "anthropic-test")
     assert model_supports(specs=config.model_specs, provider="anthropic", model_id="claude-opus-5-5",
                           capability="vision_input").supported is supported
     request = SimpleNamespace(
@@ -593,7 +594,7 @@ async def test_openai_vision_refresh_roundtrip_preserves_evidence_on_docs_failur
             if url == model_sync.OPENAI_MODEL_LIST_URL:
                 return _FakeResponse(payload={"data": [
                     {"id": "gpt-future"}, {"id": "gpt-future-2026-10-25"}, {"id": "gpt-audio"},
-                    {"id": "gpt-future-unlisted-variant"}, {"id": "gpt-text-only"},
+                    {"id": "gpt-future-unlisted-variant"}, {"id": "gpt-text-only"}, {"id": "gpt-live-1.1"},
                     {"id": "gpt-api-vision", "capabilities": {
                         "image_input": {"supported": True}, "audio_input": {"supported": False},
                     }},
@@ -603,7 +604,7 @@ async def test_openai_vision_refresh_roundtrip_preserves_evidence_on_docs_failur
             if self.docs_unavailable:
                 return _FakeResponse(status=503)
             documents = {
-                OPENAI_DOCS_BASE + ".md": (
+                OPENAI_DOCS_BASE + "/all.md": (
                     '- [Future](/api/docs/models/gpt-future.md)\n'
                     '- [Audio](/api/docs/models/gpt-audio.md)\n'
                     '- [Text](/api/docs/models/gpt-text-only.md)\n'
@@ -626,6 +627,8 @@ async def test_openai_vision_refresh_roundtrip_preserves_evidence_on_docs_failur
     monkeypatch.setattr(model_sync.aiohttp, "ClientSession", lambda: session)
     remote = await service.fetch_remote_models("openai")
     models = {m["id"]: m for m in remote["models"]}
+    assert "gpt-live-1.1" not in models
+    assert models["gpt-future"]["pricing"] == {}
     for mid in ("gpt-future", "gpt-future-2026-10-25", "gpt-api-vision"):
         assert "vision" in models[mid]["capabilities"]
     assert models["gpt-text-only"]["capabilities"] == ["text", "reasoning"]
@@ -686,7 +689,7 @@ async def test_fetch_google_uses_exact_models_api_token_limits(service, monkeypa
 
     result = await service.fetch_remote_models("google")
 
-    assert fake_session.urls == [model_sync.GOOGLE_MODELS_URL, f"{GEMINI_DOCS_BASE}/gemini-3.99-flash.md.txt"]
+    assert fake_session.urls == [model_sync.GOOGLE_MODELS_URL, f"{GEMINI_DOCS_BASE}/gemini-3.99-flash.md"]
     assert fake_session.headers[0]["x-goog-api-key"] == "google-test"
     assert "x-goog-api-key" not in fake_session.headers[1]
     assert result["stats"]["review"] == 1
@@ -698,6 +701,14 @@ async def test_fetch_google_uses_exact_models_api_token_limits(service, monkeypa
     assert model["output_tokens"] == 65536
     assert model["token_limits_provenance"] == "provider_api"
     assert model["source"] == model_sync.GOOGLE_MODELS_URL
+    service.sync_provider("google", [model])
+    saved = service.load_specs()["model_specifications"]["google"][model["id"]]
+    assert saved["description"] == model["description"]
+    assert saved["pricing"] == {}
+    refreshed = await service.fetch_remote_models("google")
+    refreshed_model = next(m for m in refreshed["models"] if m["id"] == model["id"])
+    assert refreshed_model["description"] == saved["description"]
+    assert refreshed_model["pricing"] == {}
 
 
 GEMINI_FLASH_DOC = (
@@ -708,6 +719,93 @@ GEMINI_FLASH_DOC = (
     "| Supported data types | **Inputs** Text, Image, Video, Audio, and PDF **Output** Text |\n"
     "| Versions | Read the patterns. - Deprecated: `gemini-3.5-flash` - Preview: `gemini-3-flash-preview` |\n"
 )
+
+
+@pytest.mark.asyncio
+async def test_google_native_decisions_survive_discovery_and_sync(service, monkeypatch):
+    session = _FakeSingleGetSession(payload={"models": [{
+        "name": "models/gemini-decision-2", "inputTokenLimit": 262144,
+        "outputTokenLimit": 1, "supportedGenerationMethods": ["createDecision"],
+    }]})
+    monkeypatch.setattr(model_sync.aiohttp, "ClientSession", lambda: session)
+    remote = await service.fetch_remote_models("google")
+    assert len(remote["models"]) == 1
+    model = remote["models"][0]
+    assert model["decision_api"] == {"protocol": "google_decisions"}
+    assert model["input_tokens"] == 262144 and model["output_tokens"] == 0
+    service.sync_provider("google", [model])
+    saved = service.load_specs()["model_specifications"]["google"]["gemini-decision-2"]
+    assert saved["decision_api"] == {"protocol": "google_decisions"}
+    assert saved["output_tokens"] == 0 and "decision" in saved["capabilities"]
+    saved["capabilities"] = ["decision", "vision", "audio"]
+    catalog = service.load_specs()
+    catalog["model_specifications"]["google"]["gemini-decision-2"] = saved
+    service._write_specs_atomic(catalog)
+    # The fake documentation response has no modality declarations.
+    refreshed = await service.fetch_remote_models("google")
+    service.sync_provider("google", refreshed["models"])
+    saved = service.load_specs()["model_specifications"]["google"]["gemini-decision-2"]
+    assert set(saved["capabilities"]) >= {"decision", "vision", "audio"}
+
+
+def test_ai_studio_tables_bind_inputs_to_exact_codes_and_ignore_outputs():
+    page = """
+{% table variant="model" %}
+  * Property
+  * Description
+  ---
+  * {% section class="model-property" %}
+    {% icon name="id_card" /%}Model code
+    {% /section %}
+  * `gemini-4-neon`
+  ---
+  * {% icon name="save" /%}Supported data types
+  * **Inputs** Text, Image, Video, Audio, and [Documents](/docs/document-processing) (PDF, Office, OpenDocument)
+
+    **Output** Text
+  ---
+  * Versions
+  * `gemini-elsewhere`
+{% /table %}
+{% table %}
+  * Model code
+  * `gemini-other`
+  ---
+  * Supported data types
+  * **Input** Text
+    **Output** Image, Audio
+{% /table %}
+"""
+    expected = {"gemini-4-neon": True, "gemini-other": False}
+    assert parse_gemini_model_vision(page) == expected
+    assert parse_gemini_model_vision(page, "audio") == expected
+    assert parse_gemini_model_vision(page.replace("Documents", "Unknown")) == {"gemini-other": False}
+    assert parse_gemini_model_vision(page.replace("gemini-other", "gemini-4-neon")) == {}
+
+
+def test_html_tables_bind_inputs_to_exact_codes_and_ignore_outputs():
+    page = """
+<table><thead><tr><th>Property</th><th>Description</th></tr></thead><tbody>
+<tr><th>Model code</th><th>`gemini-html`</th></tr>
+<tr><td>Supported data types</td><td>
+**Inputs**
+Text, Image, Video, Audio, and [Documents](/docs/document-processing) (PDF, Office)
+**Output** Text
+</td></tr>
+<tr><td>Versions</td><td>`gemini-unrelated`</td></tr>
+</tbody></table>
+<table>
+<tr><th>Model code</th><th><code>gemini-other</code></th></tr>
+<tr><td>Supported data types</td><td><strong>Input</strong> Text
+<strong>Output</strong> Image, Audio</td></tr>
+</table>
+"""
+    expected = {"gemini-html": True, "gemini-other": False}
+    assert parse_gemini_model_vision(page) == expected
+    assert parse_gemini_model_vision(page, "audio") == expected
+    assert parse_gemini_model_vision(page.replace("Documents", "Unknown")) == {"gemini-other": False}
+    assert parse_gemini_model_vision(page.replace("gemini-other", "gemini-html")) == {}
+    assert parse_gemini_model_vision("<table><tr><td>" + page + "</td></tr></table>") == {}
 
 
 def test_gemini_docs_require_model_code_and_structured_inputs():
@@ -764,8 +862,8 @@ async def test_gemini_vision_refresh_roundtrip_preserves_evidence_on_docs_failur
             if self.docs_unavailable:
                 return _FakeResponse(status=503)
             documents = {
-                f"{GEMINI_DOCS_BASE}/gemini-3.6-flash.md.txt": GEMINI_FLASH_DOC,
-                f"{GEMINI_DOCS_BASE}/gemini-3.5-transcribe.md.txt": GEMINI_FLASH_DOC.replace(
+                f"{GEMINI_DOCS_BASE}/gemini-3.6-flash.md": GEMINI_FLASH_DOC,
+                f"{GEMINI_DOCS_BASE}/gemini-3.5-transcribe.md": GEMINI_FLASH_DOC.replace(
                     "gemini-3.6-flash", "gemini-3.5-transcribe",
                 ).replace("Text, Image, Video, Audio, and PDF", "Audio (up to 1 hour)"),
             }
@@ -782,7 +880,7 @@ async def test_gemini_vision_refresh_roundtrip_preserves_evidence_on_docs_failur
     assert models["gemini-legacy-vision"]["capabilities"] == ["text", "vision"]
     assert models["gemini-undocumented"]["capabilities"] == ["text"]
     assert "vision_input" not in models["gemini-undocumented"]["provider_capabilities"]
-    assert sorted(session.urls) == sorted(f"{GEMINI_DOCS_BASE}/{mid}.md.txt" for mid in api_ids)
+    assert sorted(session.urls) == sorted(f"{GEMINI_DOCS_BASE}/{mid}.md" for mid in api_ids)
 
     # Match the admin UI payload, including metadata carried under raw.
     service.sync_provider("google", [
@@ -794,7 +892,7 @@ async def test_gemini_vision_refresh_roundtrip_preserves_evidence_on_docs_failur
     saved = service.load_specs()["model_specifications"]["google"]
     evidence = saved["gemini-3.6-flash"]["provider_capabilities"]["vision_input"]
     assert evidence["support"] == "supported" and evidence["source"] == "official_docs" and evidence["verified_at"]
-    assert evidence["source_url"] == f"{GEMINI_DOCS_BASE}/gemini-3.6-flash.md.txt"
+    assert evidence["source_url"] == f"{GEMINI_DOCS_BASE}/gemini-3.6-flash.md"
     assert saved["gemini-3.6-flash"]["pricing"] == {"input_per_million": 2, "output_per_million": 12}
     assert saved["gemini-3.5-transcribe"]["provider_capabilities"]["vision_input"]["support"] == "unsupported"
     assert "vision" not in saved["gemini-3.5-transcribe"]["capabilities"]
@@ -1406,6 +1504,76 @@ async def test_fetch_openrouter_remote_maps_cache_and_long_context_pricing(servi
     assert by_id["meta-llama/llama-4-scout"]["pricing"] == PLAIN_CATALOG_PRICING
     # The persisted entry still carries the old two-key pricing, so it is an update.
     assert by_id["meta-llama/llama-4-scout"]["status"] == "update"
+
+
+async def test_decision_discovery_and_persistence(service, monkeypatch):
+    session = _FakeSingleGetSession(payload={"data": [
+        {"id": "microsoft/judge", "architecture": {"input_modalities": ["text"], "output_modalities": ["decisions"]}},
+        {"id": "vendor/writer", "architecture": {"output_modalities": ["text"]}},
+        {"id": "vendor/image", "architecture": {"output_modalities": ["image"]}},
+    ]})
+    original_get = session.get
+
+    def get(url, **kwargs):
+        assert kwargs["params"] == {"output_modalities": "all"}
+        return original_get(url, **kwargs)
+
+    session.get = get
+    monkeypatch.setattr(model_sync.aiohttp, "ClientSession", lambda: session)
+    models = await service._fetch_openrouter_remote()
+    assert {model["id"] for model in models} == {"microsoft/judge", "vendor/writer"}
+    judge = next(model for model in models if model["id"] == "microsoft/judge")
+    spec = service._build_provider_spec("openrouter", judge)
+    assert spec["decision_api"] == {"protocol": "systemone"}
+    assert spec["output_tokens"] == 0
+    assert "decision" in spec["capabilities"]
+    assert "decision_api" not in next(model for model in models if model["id"] == "vendor/writer")
+
+    session = _FakeOllamaSession(tags_payload={"models": [{"name": "judge-local"}]},
+                                 show_payloads={"judge-local": {"capabilities": ["decision"]}})
+    monkeypatch.setattr(model_sync.aiohttp, "ClientSession", lambda: session)
+    models = await service._fetch_ollama_remote()
+    spec = service._build_provider_spec("ollama", models[0])
+    assert spec["decision_api"] == {"protocol": "systemone"}
+    assert spec["capabilities"] == ["decision"]
+    custom = {**spec, "decision_api": {"protocol": "openai_decisions"}}
+    assert service._build_provider_spec("ollama", models[0], custom)["decision_api"] == custom["decision_api"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("bulk", [False, True])
+def test_decision_sync_persists_through_real_save(service, wrapped, bulk):
+    model = {"key": "judge", "model_id": "judge", "context_window": 32768, "input_tokens": 32768,
+             "decision_api": {"protocol": "systemone"}, "output_tokens": 0}
+    selected = {**model, "raw": {"decision_api": model["decision_api"]}} if wrapped else model
+    if wrapped:
+        selected.pop("decision_api")
+    if bulk:
+        service.sync_providers_bulk({"openrouter": [selected]})
+    else:
+        service.sync_provider("openrouter", [selected])
+    saved = service.load_specs()["model_specifications"]["openrouter"]["judge"]
+    assert saved["output_tokens"] == 0 and saved["decision_api"] == {"protocol": "systemone"}
+
+
+def test_decision_sync_cannot_install_destinations_or_credentials(service):
+    with pytest.raises(ModelSyncError, match="administrative"):
+        service.sync_provider("openrouter", [{"model_id": "judge", "raw": {"decision_api": {
+            "protocol": "systemone", "url": "https://elsewhere.invalid", "api_key_env": "OPENAI_API_KEY"}}}])
+
+
+def test_full_sync_keeps_distinct_chat_and_decision_aliases(service):
+    service.sync_provider("openrouter", [
+        {"id": "judge", "key": "judge", "model_id": "judge", "input_tokens": 32768, "output_tokens": 8192},
+        {"id": "judge-decisions", "key": "judge-decisions", "model_id": "judge", "input_tokens": 4096,
+         "pricing": {"input_per_million": 0, "output_per_million": 0},
+         "raw": {"decision_api": {"protocol": "systemone"}, "pricing": {"per_request": 0.000001}}},
+    ])
+    saved = service.load_specs()["model_specifications"]["openrouter"]
+    assert set(saved) == {"judge", "judge-decisions"}
+    assert saved["judge-decisions"]["model_id"] == "judge"
+    assert saved["judge-decisions"]["pricing"]["per_request"] == 0.000001
+    assert "decision_api" not in saved["judge"]
 
 
 def test_sync_provider_persists_cache_and_long_context_pricing(service):

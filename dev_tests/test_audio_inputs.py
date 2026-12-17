@@ -74,6 +74,130 @@ def test_pipe_wav_duration_uses_present_frames(audio):
     assert inspect_audio(bytes(raw), "audio/wav")[2] == 1.0
 
 
+def test_audio_http_limits_keep_documents_bounded(short_tmp_path, monkeypatch, audio):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import attachments_router
+    from core import security
+
+    monkeypatch.setenv("GRANSABIO_ATTACHMENTS_CLEANUP_INTERVAL_SECONDS", "0")
+    monkeypatch.setattr("services.attachment_manager.magic", None)
+    monkeypatch.setattr(security, "MULTIPART_OVERHEAD_BYTES", 512)
+    settings = AttachmentSettings(max_size_bytes=16000, max_audio_size_bytes=40000,
+        dedupe_db_path=str(short_tmp_path/"http.sqlite"), blob_base_path=str(short_tmp_path/"http-blobs"))
+    manager = AttachmentManager(settings=settings, pepper="synthetic-test")
+    app = FastAPI()
+    app.include_router(attachments_router.router)
+    app.dependency_overrides[attachments_router.get_attachment_manager] = lambda: manager
+    app.dependency_overrides[attachments_router.get_rate_limiter] = lambda: SimpleNamespace(
+        check_ingress=AsyncMock(), count_user=AsyncMock())
+    app.add_middleware(security.RequestBodyLimitMiddleware, attachment_max_bytes=40000, default_max_bytes=1000)
+    with TestClient(app) as client:
+        response = client.post("/attachments", data={"username":"alice"},
+            files={"file":("test.wav",base64.b64decode(audio.base64_data),"audio/wav")})
+        assert response.status_code == 200, response.text
+        response = client.post("/attachments/base64", json={"username":"alice","filename":"test.wav",
+            "mime_type":"audio/wav","content_base64":audio.base64_data})
+        assert response.status_code == 200, response.text
+        for mime, name, data, expected in (("text/plain","test.txt",b"x"*17000,413),
+                                           ("audio/wav","bad.wav",b"x"*17000,400)):
+            response = client.post("/attachments", data={"username":"alice"},files={"file":(name,data,mime)})
+            assert response.status_code == expected
+        assert client.post("/attachments/url",content=b"x"*1001).status_code == 413
+
+
+def test_native_audio_limits_and_error_redaction(audio):
+    from google.genai import types
+
+    from ai_runtime.audio import validate_gemini_inline_size
+    from ai_service import AIService
+
+    with pytest.raises(AudioInputError, match="20 minutes"):
+        validate_audio_model([audio.model_copy(update={"duration_seconds":1201})],
+                             specs=_specs("openai","gpt-6.3-astra"), provider="openai", model_id="gpt-6.3-astra")
+    with pytest.raises(AudioInputError, match="20 MB"):
+        validate_gemini_inline_size("x"*19_999_990, types.GenerateContentConfig(system_instruction="too large"))
+    prefix = audio.base64_data[:80]
+    error = AIService._openai_responses_error_fields({"code":"invalid_audio", "message":"Bad: data:audio/wav;base64,"+audio.base64_data})
+    assert prefix not in str(error)
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_native_tool_entry_retry_keeps_audio_and_accounts_attempts(audio, monkeypatch, tmp_path, provider):
+    import json
+    from dataclasses import replace
+
+    import httpx
+    from google.genai import errors, types
+    from openai import InternalServerError
+
+    from ai_service import AIService
+    from dev_tests.test_call_ai_with_validation_tools import _approved_result
+    from dev_tests.test_openai_responses_default import _response
+    from dev_tests.test_provider_budget import policy, rows
+    from provider_budget import ProviderBudget
+
+    model = "gpt-6.3-astra" if provider == "openai" else "gemini-4-neon"
+    specs = _specs(provider, model)
+    specs["model_specifications"][provider][model]["capabilities"] = ["audio","function_calling"]
+    info = {**specs["model_specifications"][provider][model], "provider":provider, "max_tokens":8192}
+    monkeypatch.setattr(config,"model_specs",specs)
+    monkeypatch.setattr(type(config),"get_model_info",lambda *args,**kwargs:info)
+    monkeypatch.setattr(type(config),"validate_token_limits",lambda *args,**kwargs:{
+        "adjusted_tokens":100,"adjusted_reasoning_effort":None,"adjusted_thinking_budget_tokens":None,
+        "model_info":info,"reasoning_timeout_seconds":None})
+    monkeypatch.setattr(AIService,"_initialize_clients",lambda self:None)
+    service = AIService()
+    entry = dict(provider=provider,model=model,input_usd_per_million="8",output_usd_per_million="40",
+                 max_input_tokens=10000,max_output_tokens=100)
+    service.provider_budget = ProviderBudget(replace(policy(tmp_path),native_models_json=json.dumps([entry])))
+    monkeypatch.setattr(service,"_supports_tool_calling",lambda *args:True)
+    monkeypatch.setattr(service,"_provider_retry_delay",lambda *args,**kwargs:0)
+    monkeypatch.setattr(service,"_native_token_count",AsyncMock(return_value=None))
+    monkeypatch.setattr(service,"_record_provider_health_success",AsyncMock())
+    monkeypatch.setattr(service,"_record_provider_health_failure",AsyncMock())
+    monkeypatch.setattr(service,"_build_gemini_thinking_config_kwargs",lambda *args,**kwargs:None)
+    captured=[]
+    async def create(**kwargs):
+        captured.append(kwargs)
+        if len(captured)==1:
+            if provider=="gemini":
+                raise errors.ServerError(503,{"error":{"code":503,"message":"synthetic transient"}})
+            raise InternalServerError("synthetic transient",response=httpx.Response(503,
+                request=httpx.Request("POST","https://example.test")),body=None)
+        if provider=="gemini":
+            return types.GenerateContentResponse(candidates=[{"finish_reason":"STOP","content":{"parts":[{"text":"Protocol fixture"}]}}],
+                usage_metadata={"prompt_token_count":110,"candidates_token_count":2,"total_token_count":112})
+        response=_response("Protocol fixture")
+        if kwargs.get("stream"):
+            async def stream():
+                yield SimpleNamespace(type="response.output_text.delta",delta="Protocol fixture")
+                yield SimpleNamespace(type="response.completed",response=response)
+            return stream()
+        return response
+    if provider=="openai":
+        sdk=SimpleNamespace(responses=SimpleNamespace(create=create),close=AsyncMock())
+        sdk.with_options=lambda **kwargs:sdk
+        service.openai_client=sdk
+    else:
+        service.google_new_client=SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=create)))
+    content,envelope=await service.call_ai_with_validation_tools(prompt="Describe this recording.",model=model,
+        validation_callback=lambda text:_approved_result(),audios=[audio],max_tokens=100,max_tool_rounds=1,
+        include_default_system_context=False)
+    assert content=="Protocol fixture"
+    assert envelope.accepted
+    assert len(captured)==2
+    assert [row["state"] for row in rows(service.provider_budget)]==["uncertain","settled"]
+    for payload in captured:
+        if provider=="openai":
+            assert payload["service_tier"]=="default"
+            assert audio.base64_data in str(payload["input"])
+        else:
+            assert payload["config"].http_options.retry_options.attempts==1
+            assert payload["contents"][-1]["parts"][0].inline_data.data==base64.b64decode(audio.base64_data)
+
+
 @pytest.mark.parametrize("extension,mime", [("flac", "audio/flac"), ("ogg", "audio/ogg"), ("aac", "audio/aac")])
 def test_compressed_audio_containers(extension, mime):
     # FFmpeg-generated synthetic mono silence, no real recordings.
@@ -137,7 +261,7 @@ async def test_upload_resolve_ownership_integrity_and_aggregate_limit(short_tmp_
         await resolve_audio_inputs(request, manager, cfg)
     assert error.value.status_code == 403
     request.audios[0].username = "alice"
-    settings.max_size_bytes = len(raw) + 1
+    settings.max_audio_size_bytes = len(raw) + 1
     request.audios.append(request.audios[0].model_copy(update={"upload_id": duplicate.upload_id}))
     with pytest.raises(HTTPException) as error:
         await resolve_audio_inputs(request, manager, cfg)
@@ -238,7 +362,7 @@ def test_usage_audio_is_a_breakdown_and_never_double_counted(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["openai", "openrouter", "gemini"])
+@pytest.mark.parametrize("provider", ["openai", "openrouter", "gemini", "openai_responses"])
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("rejected", [False, True])
 async def test_public_provider_transport_preserves_audio_prompts_and_usage(audio, monkeypatch, caplog, provider, streaming, rejected):
@@ -249,7 +373,9 @@ async def test_public_provider_transport_preserves_audio_prompts_and_usage(audio
 
     from ai_service import AIRequestError, AIService
 
-    model = "gpt-audio" if provider == "openai" else "audio-test"
+    responses = provider == "openai_responses"
+    provider = "openai" if responses else provider
+    model = "gpt-6.3-astra" if responses else ("gpt-audio" if provider == "openai" else "audio-test")
     specs = _specs(provider, model)
     entry = specs["model_specifications"][provider][model]
     entry["provider_capabilities"].update(json_schema="supported", json_object="supported")
@@ -277,6 +403,11 @@ async def test_public_provider_transport_preserves_audio_prompts_and_usage(audio
             usage_metadata={"prompt_token_count": 120, "candidates_token_count": 5, "total_token_count": 125,
                             "prompt_tokens_details": [{"modality": "AUDIO", "token_count": 100}]},
         )
+    elif responses:
+        response = SimpleNamespace(status="completed", output_text=text,
+            output=[SimpleNamespace(type="message", content=[SimpleNamespace(type="output_text", text=text)])],
+            usage=SimpleNamespace(input_tokens=120, output_tokens=5, total_tokens=125,
+                                  input_tokens_details={"audio_tokens": 100}))
     elif streaming:
         response = ChatCompletionChunk(id="test", created=0, model=model, object="chat.completion.chunk",
             choices=[{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}], usage=raw_usage)
@@ -285,7 +416,11 @@ async def test_public_provider_transport_preserves_audio_prompts_and_usage(audio
             choices=[{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}])
 
     async def chunks():
-        yield response
+        if responses:
+            yield SimpleNamespace(type="response.output_text.delta", delta=text)
+            yield SimpleNamespace(type="response.completed", response=response)
+        else:
+            yield response
 
     class SDKStream:
         def __aiter__(self):
@@ -300,6 +435,7 @@ async def test_public_provider_transport_preserves_audio_prompts_and_usage(audio
         create.side_effect = (errors.ClientError(400, body) if provider == "gemini" else
             BadRequestError("Invalid input", body=body, response=httpx.Response(400, request=httpx.Request("POST", "https://example.test"))))
     sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
+    sdk.responses = SimpleNamespace(create=create)
     sdk.with_options = lambda **kwargs: sdk
     if provider == "gemini":
         methods = SimpleNamespace(generate_content=create, generate_content_stream=create)
@@ -339,6 +475,11 @@ async def test_public_provider_transport_preserves_audio_prompts_and_usage(audio
             assert parts[-1]["text"] == kwargs["prompt"]
             assert payload["config"].system_instruction == kwargs["system_prompt"]
             assert payload["config"].response_mime_type == "application/json"
+        elif responses:
+            parts = payload["input"][-1]["content"]
+            assert {"type": "input_audio", "audio_url": "data:audio/wav;base64," + audio.base64_data} in parts
+            assert {"type": "input_text", "text": kwargs["prompt"]} in parts
+            assert payload["text"]["format"]["schema"] == schema
         else:
             messages = payload["messages"]
             assert messages[0]["content"] == kwargs["system_prompt"]

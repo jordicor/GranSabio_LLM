@@ -5585,6 +5585,26 @@ def test_thinking_controls_use_the_matching_provider_catalog(ai_service_instance
     ) == {"thinking_budget": 4096}
 
 
+@pytest.mark.parametrize("level", ["high", "xhigh"])
+def test_gemini_thinking_levels_serialize_in_wire_format(monkeypatch, level):
+    from google.genai import types
+
+    from config import config
+
+    monkeypatch.setattr(config, "model_specs", {"model_specifications": {"google": {
+        "gemini-test": {"model_id": "gemini-test", "thinking_budget": {
+            "supported": True, "parameter_name": "thinking_level",
+            "levels": ["high", "xhigh"], "default_level": "high",
+        }},
+    }}})
+    service = AIService.__new__(AIService)
+    kwargs = service._build_gemini_thinking_config_kwargs(
+        "gemini-test", reasoning_effort=level, thinking_budget_tokens=None,
+    )
+    serialized = types.ThinkingConfig(**kwargs).model_dump(mode="json")
+    assert serialized["thinking_level"] == level.upper()
+
+
 def test_empty_claude_completion_is_rejected_with_usage():
     from ai_service import GenerationStoppedUnexpectedly
 

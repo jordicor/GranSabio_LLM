@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import shutil
@@ -74,6 +75,7 @@ OLLAMA_CAPABILITY_MAP = {
     "thinking": "reasoning",
     "embedding": "embeddings",
     "tools": "tool_calling",
+    "decision": "decision",
 }
 LLAMACPP_MODEL_LIST_SOURCE = "local/llama.cpp"
 ANTHROPIC_API_VERSION = "2023-06-01"
@@ -89,6 +91,12 @@ class ModelSyncError(RuntimeError):
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _review_description(description: str) -> str:
+    """Keep the discovery preview and saved description identical for the admin diff."""
+    notice = "Review metadata before relying on it in production."
+    return description if notice in description else f"{description} {notice}".strip()
 
 
 def _apply_image_support(entry: dict[str, Any], supported: bool | None, *, source: str, source_url: str, modality: str = "image") -> None:
@@ -200,6 +208,8 @@ def openrouter_pricing_from_remote(pricing: Mapping[str, Any] | None) -> dict[st
         rate = _listed_price_per_million_from_token_price(pricing.get(remote_key))
         if rate is not None:
             result[local_key] = rate
+    if "request" in pricing:
+        result["per_request"] = _request_price(pricing["request"])
     overrides = pricing.get("overrides")
     if isinstance(overrides, list):
         for override in overrides:
@@ -219,6 +229,17 @@ def openrouter_pricing_from_remote(pricing: Mapping[str, Any] | None) -> dict[st
     return result
 
 
+def _request_price(value: Any) -> float | None:
+    """Preserve per-request USD precision and unknown/dynamic prices."""
+    if isinstance(value, bool):
+        return None
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if math.isfinite(price) and price >= 0 else None
+
+
 def _normalize_pricing_block(pricing: Mapping[str, Any] | None) -> dict[str, Any]:
     """Round a catalog pricing block for persistence without losing rate keys.
 
@@ -230,6 +251,8 @@ def _normalize_pricing_block(pricing: Mapping[str, Any] | None) -> dict[str, Any
     """
     pricing = pricing or {}
     normalized: dict[str, Any] = {}
+    if "per_request" in pricing:
+        normalized["per_request"] = _request_price(pricing["per_request"])
     for key in PRICING_RATE_KEYS:
         rate = _listed_rate_per_million(pricing.get(key))
         if rate is not None:
@@ -375,6 +398,8 @@ def _ollama_description(model_id: str, details: dict[str, Any]) -> str:
 
 def _is_openai_text_candidate(model_id: str) -> bool:
     lowered = model_id.lower()
+    if lowered.startswith("gpt-live-"):  # Live sessions only, no Responses or Chat Completions.
+        return False
     if any(
         marker in lowered
         for marker in (
@@ -402,9 +427,9 @@ def _is_openai_text_candidate(model_id: str) -> bool:
 
 
 def _is_google_text_candidate(model: dict) -> bool:
-    """Filter Google models to only include text generation candidates."""
+    """Include generation and native decision models advertised by Google."""
     methods = model.get("supportedGenerationMethods", [])
-    return "generateContent" in methods
+    return "generateContent" in methods or "createDecision" in methods
 
 
 def _capabilities_from_input_modalities(input_modalities: Iterable[Any]) -> list[str]:
@@ -705,6 +730,7 @@ class ModelSyncService:
                     "id": model_id,
                     "availability": endpoint.availability,
                     "state": state or "served",
+                    **{field: model[field] for field in ("remote_model", "remote_host") if model.get(field)},
                 }
             )
         records.sort(key=lambda item: item["model_id"])
@@ -718,6 +744,7 @@ class ModelSyncService:
         async with aiohttp.ClientSession() as session:
             async with session.get(
                 OPENROUTER_MODELS_URL,
+                params={"output_modalities": "all"},
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as response:
@@ -733,6 +760,12 @@ class ModelSyncService:
 
             pricing = model.get("pricing", {}) or {}
             architecture = model.get("architecture", {}) or {}
+            output_modalities = architecture.get("output_modalities") or ["text"]
+            # Keep the existing text catalog and add decision-only models in
+            # the same discovery request. Other output families stay outside it.
+            if not {"text", "decisions"}.intersection(output_modalities):
+                continue
+            decision_only = "decisions" in output_modalities and "text" not in output_modalities
             input_modalities = architecture.get("input_modalities", []) or []
             supported_parameters = _dedupe_strings(model.get("supported_parameters") or [])
             capabilities = _capabilities_from_input_modalities(input_modalities)
@@ -755,13 +788,17 @@ class ModelSyncService:
                     "name": model.get("name", model_id),
                     "description": model.get("description", ""),
                     "provider": "openrouter",
+                    **({"decision_api": {"protocol": "systemone"}} if decision_only else {}),
                     "vendor": model_id.split("/", 1)[0] if "/" in model_id else "openrouter",
                     "context_window": context_length,
                     "input_tokens": context_length,
                     "output_tokens": output_tokens,
                     "token_limits_provenance": token_provenance,
                     "pricing": openrouter_pricing_from_remote(pricing),
-                    "capabilities": _dedupe_strings(capabilities),
+                    "capabilities": _dedupe_strings(
+                        [cap for cap in capabilities if cap != "text"] + ["decision"]
+                        if decision_only else capabilities
+                    ),
                     "supported_parameters": supported_parameters,
                     "provider_capabilities": {
                         "audio_input": {"support": "supported" if "audio" in input_modalities else "unsupported", "source": "provider_api"},
@@ -1050,6 +1087,10 @@ class ModelSyncService:
                     "name": display_name,
                     "description": description,
                     "provider": "ollama",
+                    **{field: metadata.get(field) or model.get(field)
+                       for field in ("remote_model", "remote_host") if metadata.get(field) or model.get(field)},
+                    **({"decision_api": {"protocol": "systemone"}}
+                       if "decision" in capabilities else {}),
                     "vendor": "ollama",
                     "context_window": context_window,
                     "input_tokens": input_tokens,
@@ -1364,6 +1405,12 @@ class ModelSyncService:
                     entry["output_tokens"] = output_tokens
                     entry["context_window"] = input_tokens
                     entry["source"] = GOOGLE_MODELS_URL
+                    if "createDecision" in model.get("supportedGenerationMethods", []):
+                        entry["decision_api"] = {"protocol": "google_decisions"}
+                        entry["output_tokens"] = 0
+                        entry["capabilities"] = _dedupe_strings(
+                            [cap for cap in entry.get("capabilities", []) if cap != "text"] + ["decision"]
+                        )
                     entry["token_limits_provenance"] = (
                         TOKEN_PROVENANCE_PROVIDER_API
                         if (input_tokens > 0 or output_tokens > 0)
@@ -1389,7 +1436,7 @@ class ModelSyncService:
                 for modality in ("image", "audio"):
                     _apply_image_support(entry, declaration.get(modality), source="official_docs", source_url=source_url, modality=modality)
 
-        self.logger.info("Fetched %d text-generation models from Google API", len(all_models))
+        self.logger.info("Fetched %d generation and decision models from Google API", len(all_models))
         return all_models
 
     async def _fetch_minimax_remote(self) -> list[dict[str, Any]]:
@@ -1539,23 +1586,15 @@ class ModelSyncService:
             input_tokens = context_window
         if output_tokens <= 0:
             output_tokens = max(context_window // 4, 8192) if context_window else 8192
-
-        # Description priority: remote API > existing local entry > auto-generated disclaimer.
-        # Always prefer remote_description when available (avoids stale local descriptions
-        # causing perpetual "updated" status in the sync UI).
         description = remote_description or (existing.get("description", "") if existing else "")
-        pricing = {"input_per_million": 0.0, "output_per_million": 0.0}
-        if existing:
-            pricing = dict(existing.get("pricing", {}) or pricing)
-        elif template:
-            pricing = dict(template.get("pricing", {}) or pricing)
         if not description and not existing:
-            # Only add disclaimer for brand-new discoveries, not for models
-            # already in the catalog (avoids perpetual fingerprint mismatches)
-            description = (
-                f"{display_name} auto-discovered from the {provider.title()} models API. "
-                "Review metadata before relying on it in production."
-            )
+            description = f"{display_name} auto-discovered from the {provider.title()} models API."
+        if needs_review:
+            description = _review_description(description)
+
+        # A similar ID is not a tariff. Keep unknown rates absent, including
+        # on the next sync, and retain prices curated for this exact model.
+        pricing = existing.get("pricing") if existing else None
 
         source_urls = {
             "openai": "https://developers.openai.com/api/reference/resources/models/methods/list",
@@ -1935,6 +1974,12 @@ class ModelSyncService:
         current_spec: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         current_spec = dict(current_spec or {})
+        decision_api = _nested_lookup(model, "decision_api")
+        if decision_api is not None and (
+            not isinstance(decision_api, dict) or set(decision_api) != {"protocol"}
+            or decision_api.get("protocol") not in ("systemone", "openai_decisions", "google_decisions")
+        ):
+            raise ModelSyncError("Decision discovery accepts only a protocol; destinations and credentials are administrative settings.")
         key = str(_nested_lookup(model, "key", "model_id", "id", "model") or "").strip()
         model_id = str(_nested_lookup(model, "model_id", "id", "key", "model") or key).strip()
         name = str(model.get("name") or current_spec.get("name") or _title_case_model_name(model_id))
@@ -1948,8 +1993,13 @@ class ModelSyncService:
             context_window = input_tokens
         if output_tokens <= 0:
             output_tokens = max(context_window // 4, 8192) if context_window else 8192
+        if decision_api is not None or "decision_api" in current_spec:
+            output_tokens = 0
 
         pricing = dict(model.get("pricing") or {})
+        raw_pricing = (model.get("raw") or {}).get("pricing") or {}
+        if "per_request" not in pricing and "per_request" in raw_pricing:
+            pricing["per_request"] = raw_pricing["per_request"]
         current_pricing = current_spec.get("pricing") or {}
         if "audio_input_per_million" not in pricing and "audio_input_per_million" in current_pricing:
             pricing["audio_input_per_million"] = current_pricing["audio_input_per_million"]
@@ -1999,6 +2049,11 @@ class ModelSyncService:
             )
 
         new_spec = dict(current_spec)
+        if provider == "ollama":
+            for remote_field in ("remote_model", "remote_host"):
+                new_spec[remote_field] = _nested_lookup(model, remote_field)
+        if decision_api is not None:
+            new_spec.setdefault("decision_api", decision_api)
         # The admin UI wraps remote fields in raw. Merge only declared values;
         # missing metadata must not erase vision evidence or unrelated controls.
         provider_caps = dict(current_spec.get("provider_capabilities") or {})
@@ -2055,10 +2110,7 @@ class ModelSyncService:
         )
 
         if provider in DISCOVERY_SYNC_PROVIDERS and sync_meta.get("needs_review"):
-            if "Review metadata before relying on it in production." not in new_spec["description"]:
-                new_spec["description"] = (
-                    f"{new_spec['description']} Review metadata before relying on it in production."
-                ).strip()
+            new_spec["description"] = _review_description(new_spec["description"])
 
         return new_spec
 
@@ -2087,6 +2139,9 @@ class ModelSyncService:
                 ("context_window", context_window),
             ):
                 if value is None:
+                    continue
+                if (field_name == "output_tokens" and type(value) is int and value == 0
+                        and (provider == "typesafe" or isinstance(spec.get("decision_api"), dict))):
                     continue
                 if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                     raise ModelSyncError(

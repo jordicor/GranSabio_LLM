@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import re
 import time
@@ -1919,6 +1920,17 @@ async def _publish_gran_sabio_candidate_rejected(
     )
 
 
+def _scope_phase_attempt(session: Dict[str, Any], event: ContentEvent, *, scope: str = "") -> ContentEvent:
+    """Give per-round producer attempts a stable session-wide trace identity."""
+    key = json.dumps([event.phase, event.model or "", event.layer or ""])
+    attempts = session.setdefault("phase_content_attempts", {}).setdefault(key, {})
+    identity = json.dumps([event.iteration, scope, (event.data or {}).get("evaluation_id"), event.attempt])
+    if identity not in attempts:
+        attempts[identity] = max(attempts.values(), default=(event.attempt or 1) - 1) + 1
+    event.attempt = attempts[identity]
+    return event
+
+
 async def _consume_phase_content_event(
     session_id: str,
     session: Dict[str, Any],
@@ -1949,6 +1961,7 @@ async def _consume_phase_content_event(
         event.iteration = iteration
     if event.attempt is None:
         event.attempt = session.get(live_attempt_key(field_name))
+    _scope_phase_attempt(session, event, scope=f"{field_name}:{session.get(live_attempt_key(field_name))}")
 
     if event.content_status == ContentStatus.ACCEPTED:
         await _commit_live_session_field(session_id, field_name, event.content)
@@ -2129,6 +2142,8 @@ def _make_arbiter_tool_event_callback(session_id: str, session: Dict[str, Any]):
 
     project_id = session.get("project_id")
     request_name = session.get("request_name")
+    session["tool_callback_sequence"] = session.get("tool_callback_sequence", 0) + 1
+    callback_scope = f"tool:{session['tool_callback_sequence']}"
     tool_stream_state: Dict[Tuple[str, str, str, str, str, str], Dict[str, Any]] = {}
     # One tool loop per Arbiter resolution, but ONE callback per QA run: the
     # attempt id has to be counted here. Without it every resolution of the run
@@ -2154,7 +2169,7 @@ def _make_arbiter_tool_event_callback(session_id: str, session: Dict[str, Any]):
                     tool_stream_state,
                 )
             await publish_content_event(
-                ContentEvent(
+                _scope_phase_attempt(session, ContentEvent(
                     phase=ContentPhase.ARBITER,
                     content=visible_chunk or "",
                     is_thinking=is_thinking,
@@ -2178,7 +2193,7 @@ def _make_arbiter_tool_event_callback(session_id: str, session: Dict[str, Any]):
                     ),
                     event=_tool_loop_publish_event_name(event_name, visible_chunk),
                     data=payload,
-                )
+                ), scope=callback_scope)
             )
         except Exception:
             # Telemetry must never break Arbiter execution; a dropped event is
@@ -2211,6 +2226,8 @@ def _make_qa_tool_event_callback(session_id: str, session: Dict[str, Any]):
 
     project_id = session.get("project_id")
     request_name = session.get("request_name")
+    session["tool_callback_sequence"] = session.get("tool_callback_sequence", 0) + 1
+    callback_scope = f"tool:{session['tool_callback_sequence']}"
     # Decoding buffer of the streamed tool arguments, per evaluator AND attempt: a
     # new attempt restarts those arguments from scratch, so inheriting the buffer
     # of the attempt it replaced would decode its text against a stale prefix.
@@ -2283,7 +2300,7 @@ def _make_qa_tool_event_callback(session_id: str, session: Dict[str, Any]):
                 session["qa_content"] = str(session.get("qa_content", "")) + visible_chunk
 
             await publish_content_event(
-                ContentEvent(
+                _scope_phase_attempt(session, ContentEvent(
                     phase=ContentPhase.QA,
                     content=visible_chunk or "",
                     is_thinking=is_thinking,
@@ -2308,7 +2325,7 @@ def _make_qa_tool_event_callback(session_id: str, session: Dict[str, Any]):
                     ),
                     event=_tool_loop_publish_event_name(event_name, visible_chunk),
                     data=payload,
-                )
+                ), scope=callback_scope)
             )
         except Exception:
             # Telemetry must never break QA execution; a dropped event is still
@@ -7925,6 +7942,7 @@ If JSON is requested, reduce verbosity inside string fields and keep the JSON co
                     data.project_epoch = session.get("project_epoch")
                     data.request_name = session.get("request_name")
                     data.iteration = iteration + 1
+                    _scope_phase_attempt(session, data)
                     # The bus carries the raw chunk: the header only exists to
                     # keep the flat session surface readable, while stream
                     # subscribers get qa_model/qa_layer as structured fields.
@@ -9257,6 +9275,7 @@ If JSON is requested, reduce verbosity inside string fields and keep the JSON co
                             # evaluation belongs to the iteration that exhausted
                             # the loop.
                             data.iteration = session.get("current_iteration")
+                            _scope_phase_attempt(session, data, scope="final_review")
                             await publish_content_event(data)
                             return
 

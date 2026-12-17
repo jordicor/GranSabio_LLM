@@ -154,7 +154,7 @@ class ProjectStreamManager:
             if "status" in self.phases:
                 snapshot = await get_project_status(
                     self.project_id,
-                    include_content_snapshot=True,
+                    include_content_snapshot=self.phases != {"status"},
                     visibility=self.visibility,
                 )
                 snapshot_event = self._build_snapshot_event(snapshot)

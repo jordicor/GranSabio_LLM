@@ -1531,6 +1531,33 @@ def test_empty_shared_context_preserves_legacy_component_accounting(shared_conte
     )
 
 
+@pytest.mark.parametrize("provider,protocol", [("openrouter", "systemone"), ("openai", "openai_decisions")])
+async def test_typed_preflight_and_qa_count_actual_protocol(monkeypatch, provider, protocol):
+    previous_info = type(context_preflight.config).get_model_info
+
+    def info(self, model, **kwargs):
+        if model == "judge":
+            return {"provider": provider, "model_id": "wire-judge", "decision_api": {"protocol": protocol}}
+        return previous_info(self, model, **kwargs)
+
+    monkeypatch.setattr(type(context_preflight.config), "get_model_info", info)
+    monkeypatch.setitem(FAKE_LIMITS, "judge", _limits(provider=provider))
+    payload = _payload(qa_models=["judge"], qa_layers=[_qa_layer()], shared_context="Shared evidence.",
+                       llm_routing={"calls": {"preflight.validate": {"model": "judge"}}})
+    response = await context_preflight.build_context_preflight_response(payload)
+    assert response["accepted"] is True
+    specs = context_preflight._build_participant_specs(payload)
+    typed = [spec for spec in specs if spec.requested_model == "judge"]
+    assert len(typed) == 2
+    for spec in typed:
+        assert spec.call_kind == "system_one" and spec.output_tokens == spec.reasoning_tokens == 0
+        assert len(spec.fixed_components) == 1
+        body = context_preflight.json.loads(spec.fixed_components[0][1])
+        state = context_preflight.json.loads(body["input"]) if protocol == "openai_decisions" else body["state"]
+        assert state["shared_context"] == "Shared evidence."
+        assert body["model"] == "wire-judge"
+
+
 async def test_oversized_shared_context_rejects_the_generator_budget() -> None:
     payload = _payload(model="tiny-model", max_tokens=1024)
     assert (await context_preflight.build_context_preflight_response(payload))["accepted"] is True

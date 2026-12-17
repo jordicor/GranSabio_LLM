@@ -66,6 +66,11 @@ SUBSCRIPTION_API_EQUIVALENT_MODELS = {
 }
 
 SYSTEM_ONE_NOUL_YES_THRESHOLD = 0.5
+# TypeSafe documents decimal 32k/64k default caps and a 262k extended window.
+# Use the conservative decimal defaults when selecting the opt-in header.
+TYPESAFE_DEFAULT_QUESTION_CONTEXT_TOKENS = 32000
+TYPESAFE_DEFAULT_REQUEST_CONTEXT_TOKENS = 64000
+TYPESAFE_LONG_CONTEXT_MODELS = frozenset({"jev-latest", "jev-1.13.0", "jev-1.14.0", "jev-1.16.0"})
 SYSTEM_ONE_QA_SCORE_LEVELS = (
     "Does not satisfy the criterion; the content is unusable for this requirement.",
     "Mostly fails the criterion, with major errors or omissions.",
@@ -176,11 +181,15 @@ def resolve_model_catalog_entry(model_name: str, model_specs: Optional[Dict[str,
                 if candidate == model_key or (
                     candidate == catalog_model_id
                     and (provider != "chatgpt" or qualified_provider == "chatgpt")
+                    and "decision_api" not in model_data
                 ):
                     candidate_matches.append((str(provider), model_key, model_data))
 
         if not candidate_matches:
             continue
+        exact_matches = [match for match in candidate_matches if match[1] == candidate]
+        if exact_matches:
+            candidate_matches = exact_matches
         if qualified_provider is None and len({match[0] for match in candidate_matches}) > 1:
             # An exact unqualified collision cannot safely select a provider.
             break
@@ -428,6 +437,10 @@ AUDIO_ADMISSION_TOKENS_PER_SECOND = 50  # Conservative across supported audio ro
 class AttachmentSettings(BaseModel):
     """Attachment ingestion configuration and limits."""
 
+    max_audio_size_bytes: int = Field(
+        default=100 * 1024 * 1024, gt=0,
+        description="Maximum audio attachment and aggregate audio bytes per request; provider limits also apply",
+    )
     max_size_bytes: int = Field(
         default=10 * 1024 * 1024,
         description="Maximum allowed attachment size in bytes",
@@ -1052,9 +1065,13 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
     PROVIDER_BUDGET_OUTPUT_USD_PER_MILLION: str = Field(default="", description="Maximum completion tariff in USD per million tokens")
     PROVIDER_BUDGET_MAX_INPUT_TOKENS: int = Field(default=0, description="Verified model input ceiling, including framing")
     PROVIDER_BUDGET_MAX_OUTPUT_TOKENS: int = Field(default=0, description="Verified max_tokens ceiling including reasoning")
-    PROVIDER_BUDGET_TYPESAFE_MODEL: str = Field(default="", description="Optional bounded TypeSafe wire model sharing the spend ledger")
+    PROVIDER_BUDGET_TYPESAFE_MODEL: str = Field(default="", description="Comma-separated TypeSafe wire IDs sharing one input tariff and ceiling")
     PROVIDER_BUDGET_TYPESAFE_INPUT_USD_PER_MILLION: str = Field(default="", description="Verified TypeSafe input-only tariff")
     PROVIDER_BUDGET_TYPESAFE_MAX_INPUT_TOKENS: int = Field(default=0, description="Verified TypeSafe input ceiling")
+    PROVIDER_BUDGET_GOOGLE_DECISION_MODEL: str = Field(default="", description="Optional bounded Google Decisions wire model sharing the spend ledger")
+    PROVIDER_BUDGET_GOOGLE_DECISION_INPUT_USD_PER_MILLION: str = Field(default="", description="Verified Google Decisions input-only tariff")
+    PROVIDER_BUDGET_GOOGLE_DECISION_MAX_INPUT_TOKENS: int = Field(default=0, description="Verified Google Decisions input ceiling")
+    PROVIDER_BUDGET_NATIVE_MODELS_JSON: str = Field(default="", description="Explicit native generation models and conservative input/output tariff ceilings sharing the existing ledger")
     RETRY_DELAY: float = Field(default=10.0, description="Base delay between retries in seconds")
     RETRY_BACKOFF_MULTIPLIER: float = Field(default=2.0, description="Multiplier for exponential backoff (delay = base * multiplier^attempt)")
     RETRY_MAX_DELAY: float = Field(default=120.0, description="Maximum delay between retries in seconds")
@@ -1622,6 +1639,11 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
             self.CONTEXT_UNKNOWN_REJECT_TOKENS,
         ) = context_budget.resolve_unknown_capacity_thresholds()
 
+        audio_size_override = os.getenv("ATTACHMENTS_MAX_AUDIO_SIZE_BYTES")
+        if audio_size_override:
+            self.ATTACHMENTS.max_audio_size_bytes = int(audio_size_override)
+            if self.ATTACHMENTS.max_audio_size_bytes <= 0:
+                raise ValueError("ATTACHMENTS_MAX_AUDIO_SIZE_BYTES must be positive")
         max_size_override = os.getenv("ATTACHMENTS_MAX_SIZE_BYTES")
         if max_size_override:
             try:
@@ -2043,10 +2065,12 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
             "PROVIDER_BUDGET_LEDGER_PATH", "PROVIDER_BUDGET_LIMIT_USD", "PROVIDER_BUDGET_OPENROUTER_MODEL",
             "PROVIDER_BUDGET_INPUT_USD_PER_MILLION", "PROVIDER_BUDGET_OUTPUT_USD_PER_MILLION",
             "PROVIDER_BUDGET_TYPESAFE_MODEL", "PROVIDER_BUDGET_TYPESAFE_INPUT_USD_PER_MILLION",
+            "PROVIDER_BUDGET_GOOGLE_DECISION_MODEL", "PROVIDER_BUDGET_GOOGLE_DECISION_INPUT_USD_PER_MILLION",
+            "PROVIDER_BUDGET_NATIVE_MODELS_JSON",
         ):
             setattr(self, budget_field, os.getenv(budget_field, ""))
         for budget_field in ("PROVIDER_BUDGET_MAX_INPUT_TOKENS", "PROVIDER_BUDGET_MAX_OUTPUT_TOKENS",
-                             "PROVIDER_BUDGET_TYPESAFE_MAX_INPUT_TOKENS"):
+                             "PROVIDER_BUDGET_TYPESAFE_MAX_INPUT_TOKENS", "PROVIDER_BUDGET_GOOGLE_DECISION_MAX_INPUT_TOKENS"):
             setattr(self, budget_field, int(os.getenv(budget_field, "0")))
         self.SDK_LLAMACPP_TIMEOUT_SECONDS = int(
             resolve_env_timeout(
@@ -2429,6 +2453,10 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
             api_key = "personal-subscription"  # The real OAuth token never enters this API.
         elif provider == "fake" or resolved["is_test_model"]:
             api_key = "fake"
+        decision_api = model_data.get("decision_api")
+        if isinstance(decision_api, dict) and decision_api.get("api_key_env"):
+            env_hint = str(decision_api["api_key_env"])
+            api_key = os.getenv(env_hint, "") if require_api_key else ""
         if require_api_key and not api_key and provider not in ("ollama", "openai_compatible", "fake"):
             msg = (
                 f"[CONFIG ERROR] Missing API key for provider '{provider_name}' "
@@ -2453,6 +2481,8 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
             "capabilities": model_data.get("capabilities", []),
             "special_features": model_data.get("special_features", []),
             "provider_capabilities": model_data.get("provider_capabilities", {}),
+            **({"decision_api": model_data["decision_api"]} if "decision_api" in model_data else {}),
+            **{field: model_data[field] for field in ("remote_model", "remote_host") if model_data.get(field)},
             "supported_parameters": model_data.get("supported_parameters", []),
             "parameter_constraints": model_data.get("parameter_constraints", {}),
             "sync_metadata": model_data.get("sync_metadata", {}),
@@ -2476,8 +2506,8 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
             )
         return target
 
-    def get_subscription_capacity_metadata(self, model_name: str) -> Dict[str, Any]:
-        """Use one subscription capacity view for catalog, detail and dispatch."""
+    def get_model_capacity_metadata(self, model_name: str) -> Dict[str, Any]:
+        """Use resolved capacity for catalog, detail and dispatch."""
         limits = self.get_model_token_limits(model_name) or {}
         return {
             "input_tokens": limits.get("max_input_tokens"),
@@ -2485,6 +2515,10 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
             "context_window": limits.get("max_total_context_tokens"),
             "token_limits": limits,
         }
+
+    def get_subscription_capacity_metadata(self, model_name: str) -> Dict[str, Any]:
+        """Keep the subscription accessor on the shared resolved capacity view."""
+        return self.get_model_capacity_metadata(model_name)
 
     def get_model_token_limits(self, model_name: str) -> Optional[Dict[str, Any]]:
         """
@@ -2516,6 +2550,11 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
             resolved.get("model_id"),
             resolved.get("base_model"),
         ]
+        if "decision_api" in model_data:
+            # The same wire model can expose chat and decisions with different
+            # limits. Only this decision entry's explicit identities apply.
+            candidate_keys = [str(model_name or "").strip(), resolved.get("model_key"),
+                              f"{resolved.get('catalog_provider')}::{resolved.get('model_key')}"]
         if provider == "chatgpt":
             # Subscription capacity is account-specific. Bare slugs belong to
             # API catalog entries, including their curated limits and tariffs.
@@ -2593,7 +2632,7 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
         family_floor = _match_model_family_floor(
             self.MODEL_FAMILY_FLOORS or {},
             resolved,
-        )
+        ) if "decision_api" not in model_data else None
 
         # Exact provider metadata (including Gemini inputTokenLimit /
         # outputTokenLimit cached by model sync) and explicit local runtime
@@ -2702,7 +2741,8 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
         """
         Validate curated token-limit invariants at load time.
 
-        Fail-closed on non-positive values; WARN (not fail) on comparable
+        Input/total limits must be positive; zero output is valid for decision
+        models. WARN (not fail) on comparable
         output>total / input>total and on curated entries that reference an
         unknown catalog model.
         """
@@ -2712,6 +2752,12 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
         for key, entry in curated.items():
             if not isinstance(entry, dict):
                 continue
+            resolved = resolve_model_catalog_entry(key, self.model_specs)
+            model_data = resolved.get("model_data") or {}
+            capabilities = entry.get("capabilities") or []
+            is_decision = (isinstance(model_data.get("decision_api"), dict)
+                           or resolved.get("provider") == "typesafe"
+                           or (isinstance(capabilities, list) and "decision" in capabilities))
 
             for field_name in (
                 "max_input_tokens",
@@ -2721,10 +2767,11 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
                 value = entry.get(field_name)
                 if value is None:
                     continue
-                if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                minimum = 0 if field_name == "max_output_tokens" and is_decision else 1
+                if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
                     msg = (
                         f"[CONFIG ERROR] Curated model-limits entry '{key}' has a "
-                        f"non-positive {field_name}: {value!r}."
+                        f"invalid {field_name}: {value!r} (minimum {minimum})."
                     )
                     print(msg, file=sys.stderr, flush=True)
                     raise RuntimeError(msg)
@@ -2755,7 +2802,6 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
                     max_total,
                 )
 
-            resolved = resolve_model_catalog_entry(key, self.model_specs)
             if not resolved.get("matched"):
                 unknown_models.append(key)
 
@@ -4090,8 +4136,9 @@ Act to the highest editorial standards and deliver a concise, well-reasoned deci
                     "billing_mode": model_data.get("billing_mode", "api"),
                     "reasoning_effort": model_data.get("reasoning_effort", {}),
                 }
+                if provider in {"chatgpt", "typesafe"}:
+                    model_entry.update(self.get_model_capacity_metadata(f"{provider}::{model_name}"))
                 if provider == "chatgpt":
-                    model_entry.update(self.get_subscription_capacity_metadata(model_name))
                     model_entry["max_context_window"] = model_data.get("max_context_window")
                 model_entry["audio_input"] = audio_support_info(
                     specs=catalog, provider=provider, model_id=model_entry["model_id"],

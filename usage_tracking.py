@@ -215,6 +215,10 @@ class UsageRecord:
         for key in (
             "billing_mode",
             "requested_model",
+            "response_model",
+            "model_identity_source",
+            "provider_credits_usd",
+            "cost_total_unknown",
             "qa_model",
             "qa_layer",
             "tool_loop",
@@ -352,7 +356,10 @@ class UsageTracker:
                     iteration=iteration,
                     layer=layer,
                     operation=operation or usage_payload.get("operation"),
-                    metadata={**meta, **{key: usage_payload[key] for key in ("audio_input", "audio_inputs") if key in usage_payload}, **({
+                    metadata={**meta, **{key: usage_payload[key] for key in (
+                        "audio_input", "audio_inputs", "requested_model", "response_model", "model_identity_source",
+                        "provider_credits_usd", "cost_total_unknown",
+                    ) if key in usage_payload}, **({
                         key: usage_payload[key]
                         for key in ("billing_mode", "request_id", "usage_reported")
                         if key in usage_payload
@@ -448,7 +455,7 @@ class UsageTracker:
         if cost is not None:
             # The provider reported what it billed; no catalog estimate is used.
             cost_basis = PROVIDER_BILLED_COST_BASIS
-        else:
+        elif not (metadata or {}).get("cost_total_unknown"):
             cost = self._estimate_cost(
                 model_name, input_tokens, output_tokens,
                 cached_input_tokens=cached_input_tokens or 0,
@@ -726,6 +733,9 @@ class UsageTracker:
             pricing = {**pricing, **long_context}
         input_rate = pricing.get("input_per_million")
         output_rate = pricing.get("output_per_million")
+        request_price = pricing.get("per_request", 0.0)
+        if request_price is None:
+            return None
 
         if input_rate is None and output_rate is None:
             return None
@@ -759,7 +769,7 @@ class UsageTracker:
             if output_rate is not None
             else 0.0
         )
-        return input_cost + output_cost
+        return input_cost + output_cost + float(request_price)
 
     def _aggregate_records(self) -> Dict[str, Any]:
         """Pre-compute aggregates shared by multiple summaries."""

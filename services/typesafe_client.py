@@ -15,7 +15,12 @@ import httpx
 
 import context_budget
 import json_utils as json
-from config import config
+from config import (
+    TYPESAFE_DEFAULT_QUESTION_CONTEXT_TOKENS,
+    TYPESAFE_DEFAULT_REQUEST_CONTEXT_TOKENS,
+    TYPESAFE_LONG_CONTEXT_MODELS,
+    config,
+)
 
 DEFAULT_TYPESAFE_BASE_URL = "https://api.typesafe.ai"
 DEFAULT_TYPESAFE_TIMEOUT_SECONDS = 120.0
@@ -43,6 +48,9 @@ class TypeSafeRequestError(TypeSafeError):
 
 class TypeSafeResponseError(TypeSafeError):
     """TypeSafe returned a body that does not satisfy the System One contract."""
+
+    usage: Optional[dict[str, Any]] = None
+    model: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +97,8 @@ def _api_key(explicit: Optional[str] = None) -> str:
 
 
 def _require_finite_unit_interval(value: Any, *, field: str) -> float:
+    if isinstance(value, bool):
+        raise TypeSafeResponseError(f"TypeSafe returned an invalid {field}")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
@@ -99,6 +109,8 @@ def _require_finite_unit_interval(value: Any, *, field: str) -> float:
 
 
 def _require_finite_number(value: Any, *, field: str) -> float:
+    if isinstance(value, bool):
+        raise TypeSafeResponseError(f"TypeSafe returned an invalid {field}")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
@@ -129,7 +141,7 @@ def _validate_question(question_id: str, question: Any) -> dict[str, Any]:
             raise TypeSafeConfigurationError(
                 f"TypeSafe choice '{question_id}' requires a criteria map of at least two options"
             )
-        if any(not str(option).strip() for option in criteria):
+        if any(not isinstance(option, str) or not option.strip() for option in criteria):
             raise TypeSafeConfigurationError(
                 f"TypeSafe choice '{question_id}' has an empty option id"
             )
@@ -151,7 +163,7 @@ def _validate_question(question_id: str, question: Any) -> dict[str, Any]:
             raise TypeSafeConfigurationError(
                 f"TypeSafe score '{question_id}' criteria must be non-empty strings"
             )
-    return dict(question)
+    return {**question, "type": question_type}
 
 
 def validate_questions(questions: Any) -> dict[str, dict[str, Any]]:
@@ -161,14 +173,14 @@ def validate_questions(questions: Any) -> dict[str, dict[str, Any]]:
         raise TypeSafeConfigurationError("TypeSafe requires a non-empty questions object")
     validated: dict[str, dict[str, Any]] = {}
     for raw_id, raw_question in questions.items():
-        question_id = str(raw_id).strip()
-        if not question_id:
+        if not isinstance(raw_id, str) or not raw_id.strip():
             raise TypeSafeConfigurationError("TypeSafe question ids must be non-empty strings")
+        question_id = raw_id
         validated[question_id] = _validate_question(question_id, raw_question)
     return validated
 
 
-def _validate_choice_answer(question_id: str, question: Mapping[str, Any], answer: Mapping[str, Any]) -> None:
+def _validate_choice_answer(question_id: str, question: Mapping[str, Any], answer: Mapping[str, Any], *, optional_metadata: bool = False) -> None:
     options = question.get("criteria")
     if not isinstance(options, Mapping):
         raise TypeSafeResponseError(f"TypeSafe choice '{question_id}' is missing criteria")
@@ -177,6 +189,10 @@ def _validate_choice_answer(question_id: str, question: Mapping[str, Any], answe
     probabilities = answer.get("probabilities")
     if not isinstance(choice, str) or choice not in options:
         raise TypeSafeResponseError("TypeSafe returned an invalid choice distribution")
+    if not optional_metadata or "confidence" in answer:
+        _require_finite_unit_interval(answer.get("confidence"), field="confidence")
+    if optional_metadata and "probabilities" not in answer:
+        return
     if not isinstance(probabilities, Mapping):
         raise TypeSafeResponseError("TypeSafe returned an invalid choice distribution")
     probability_ids = {str(key) for key in probabilities}
@@ -184,6 +200,8 @@ def _validate_choice_answer(question_id: str, question: Mapping[str, Any], answe
         raise TypeSafeResponseError("TypeSafe returned an invalid choice distribution")
     parsed: dict[str, float] = {}
     for key, raw in probabilities.items():
+        if isinstance(raw, bool):
+            raise TypeSafeResponseError("TypeSafe returned an invalid choice distribution")
         try:
             value = float(raw)
         except (TypeError, ValueError) as exc:
@@ -195,7 +213,6 @@ def _validate_choice_answer(question_id: str, question: Mapping[str, Any], answe
         raise TypeSafeResponseError("TypeSafe returned an invalid choice distribution")
     if parsed[choice] < max(parsed.values()) - _CHOICE_MAX_PROB_TOL:
         raise TypeSafeResponseError("TypeSafe returned an invalid choice distribution")
-    _require_finite_unit_interval(answer.get("confidence"), field="confidence")
 
 
 def _validate_noul_answer(answer: Mapping[str, Any]) -> None:
@@ -208,11 +225,31 @@ def _validate_score_answer(question: Mapping[str, Any], answer: Mapping[str, Any
         raise TypeSafeResponseError("TypeSafe score is outside the requested scale")
     if "legend" not in answer or answer.get("legend") is None:
         raise TypeSafeResponseError("TypeSafe score answer is missing legend")
+    probabilities = answer.get("probabilities")
+    if probabilities is not None:
+        expected = {str(i) for i in range(len(question["criteria"]))}
+        if not isinstance(probabilities, Mapping) or set(probabilities) != expected:
+            raise TypeSafeResponseError("Invalid score distribution")
+        values = {key: _require_finite_unit_interval(value, field="score probability")
+                  for key, value in probabilities.items()}
+        # System One can serialize each probability and the score independently
+        # to two decimals. Bound that rounding error instead of comparing the
+        # rounded weighted mean to an unrounded calculation at fixed precision.
+        rounded = all(math.isclose(value, round(value, 2), abs_tol=1e-12)
+                      for value in [score, *values.values()])
+        sum_tolerance = 0.005 * len(values) if rounded else _CHOICE_PROBABILITY_SUM_ABS_TOL
+        score_tolerance = 0.005 * (1 + sum(range(len(values)))) if rounded else 0.01
+        if not math.isclose(sum(values.values()), 1.0, abs_tol=sum_tolerance + 1e-12):
+            raise TypeSafeResponseError("Invalid score distribution")
+        if not math.isclose(score, sum(int(key) * value for key, value in values.items()),
+                            abs_tol=score_tolerance + 1e-12):
+            raise TypeSafeResponseError("Score does not match its probability distribution")
 
 
 def _validate_answers(
     questions: Mapping[str, Mapping[str, Any]],
     answers: Any,
+    *, optional_choice_metadata: bool = False,
 ) -> dict[str, dict[str, Any]]:
     if not isinstance(answers, Mapping):
         raise TypeSafeResponseError("TypeSafe returned an invalid evaluation response")
@@ -230,7 +267,7 @@ def _validate_answers(
                 f"TypeSafe answer '{question_id}' has type {actual_type!r}, expected {expected_type!r}"
             )
         if expected_type == "choice":
-            _validate_choice_answer(question_id, question, answer)
+            _validate_choice_answer(question_id, question, answer, optional_metadata=optional_choice_metadata)
         elif expected_type == "noul":
             _validate_noul_answer(answer)
         else:
@@ -250,6 +287,18 @@ def _validate_usage(usage: Any) -> dict[str, Any]:
         if type(value) is not int or value < 0:
             raise TypeSafeResponseError("TypeSafe returned an invalid evaluation response")
         payload[field] = value
+    cost = payload.get("cost")
+    if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float))
+                             or not math.isfinite(cost) or cost < 0):
+        raise TypeSafeResponseError("Invalid decision cost")
+    details = payload.get("input_tokens_details")
+    if details is not None and not isinstance(details, Mapping):
+        raise TypeSafeResponseError("Invalid decision input token details")
+    for fields in (payload, details or {}):
+        for field in ("cached_tokens", "cache_write_tokens"):
+            value = fields.get(field)
+            if value is not None and (type(value) is not int or not 0 <= value <= payload["input_tokens"]):
+                raise TypeSafeResponseError("Invalid decision cached token count")
     return payload
 
 
@@ -277,6 +326,32 @@ def build_system_one_budget(
         reserved_output_tokens=0,
         content_type_hint="json",
     )
+
+
+def context_headers(payload: Mapping[str, Any]) -> dict[str, str]:
+    """Enable Jev's extended window when either normal context cap is at risk.
+
+    Reuse the admission estimator and margin. Count the shared state once,
+    then each question: request and per-question caps are distinct. This only
+    chooses a transport header; the normal admission barrier owns rejection.
+    """
+    model = str(payload["model"])
+    if model not in TYPESAFE_LONG_CONTEXT_MODELS:
+        return {}
+
+    def tokens(value: Any) -> int:
+        return context_budget.count_tokens(
+            json.dumps(value, ensure_ascii=False), "typesafe", model, hint="json",
+        )[0]
+
+    state_tokens = tokens(payload["state"])
+    question_tokens = [tokens({name: question}) for name, question in payload["questions"].items()]
+    overhead = tokens({"model": model, "state": None, "questions": {}}) + context_budget.FRAMING_FIXED_TOKENS
+    fraction = 1.0 - context_budget.resolve_margin(context_budget.CountMethod.CONSERVATIVE_ESTIMATE)
+    if (state_tokens + sum(question_tokens) + overhead > TYPESAFE_DEFAULT_REQUEST_CONTEXT_TOKENS * fraction
+            or state_tokens + max(question_tokens, default=0) + overhead > TYPESAFE_DEFAULT_QUESTION_CONTEXT_TOKENS * fraction):
+        return {"TypeSafe-Danger-Zone-Long-Context": "true"}
+    return {}
 
 
 async def evaluate(
@@ -311,7 +386,7 @@ async def evaluate(
         try:
             response = await http.post(
                 endpoint,
-                headers={"Authorization": f"Bearer {key}"},
+                headers={"Authorization": f"Bearer {key}", **context_headers(payload)},
                 json=payload,
                 timeout=timeout_seconds,
             )
@@ -330,11 +405,16 @@ async def evaluate(
             raise TypeSafeResponseError("TypeSafe returned an invalid evaluation response") from exc
         if not isinstance(body, Mapping):
             raise TypeSafeResponseError("TypeSafe returned an invalid evaluation response")
-        response_model = str(body.get("model") or "").strip()
-        if not response_model:
-            raise TypeSafeResponseError("TypeSafe returned an invalid evaluation response")
-        answers = _validate_answers(validated_questions, body.get("answers"))
         usage = _validate_usage(body.get("usage"))
+        response_model = body.get("model")
+        try:
+            if not isinstance(response_model, str) or not response_model.strip():
+                raise TypeSafeResponseError("TypeSafe returned an invalid evaluation response")
+            answers = _validate_answers(validated_questions, body.get("answers"))
+        except TypeSafeResponseError as exc:
+            exc.usage = usage
+            exc.model = response_model if isinstance(response_model, str) else None
+            raise
         return TypeSafeEvaluation(model=response_model, answers=answers, usage=usage)
     finally:
         if owns_client:

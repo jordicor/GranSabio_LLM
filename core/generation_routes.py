@@ -786,6 +786,7 @@ async def _generate_content_once(request: ContentRequest):
     """Keep request policy isolated while admission and background tasks inherit it."""
     from provider_drain import ProviderDispatchClosed
     from runtime_logging import require_log_capacity
+    from services.decision_client import DecisionConfigurationError
     from shared_context import PromptCachePolicyError, prompt_cache_scope
 
     try:
@@ -797,7 +798,7 @@ async def _generate_content_once(request: ContentRequest):
     with prompt_cache_scope(request.prompt_cache):
         try:
             return await _generate_content_once_with_cache_policy(request)
-        except PromptCachePolicyError as exc:
+        except (PromptCachePolicyError, DecisionConfigurationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -1235,8 +1236,12 @@ async def _generate_content_once_with_cache_policy(request: ContentRequest):
             except Exception as exc:
                 logger.debug("Could not resolve auto_qa.plan routing for admission: %s", exc)
         preflight_admission_max_tokens = 800
+        from services.decision_client import is_decision_model
+
         _preflight_route = getattr(request, "_preflight_route", None)
-        if preflight_will_run and selected_preflight_model and _preflight_route is not None:
+        if preflight_will_run and selected_preflight_model and is_decision_model(selected_preflight_model):
+            preflight_admission_max_tokens = 0
+        elif preflight_will_run and selected_preflight_model and _preflight_route is not None:
             try:
                 preflight_admission_max_tokens = (
                     config.resolve_output_max_tokens(
@@ -1276,6 +1281,7 @@ async def _generate_content_once_with_cache_policy(request: ContentRequest):
                 int(item.get("size_bytes", 0) or 0) for item in (preflight_context or [])
             ),
             audio_tokens=estimate_audio_tokens(resolved_audios),
+            context_documents=preflight_context,
         )
         if technical_admission.diagnostics:
             logger.info(
@@ -1692,6 +1698,8 @@ async def get_status(
         "request_name": session.get("request_name"),
         "status": session["status"].value,
         "current_iteration": session["current_iteration"],
+        "completed_review_count": len(session.get("iterations") or []),
+        "gran_sabio_supervisor": session.get("gran_sabio_supervisor"),
         "max_iterations": session["max_iterations"],
         **_verbose_log_window(session, verbose_since),
         "created_at": session["created_at"].isoformat(),
@@ -1800,13 +1808,22 @@ async def get_result(session_id: str):
     return payload
 
 
-async def _hard_stop_session_runtime(session_id: str) -> Dict[str, Any]:
+async def _hard_stop_session_runtime(session_id: str, *, expected_review_count: int | None = None) -> Dict[str, Any]:
     if not await session_exists(session_id) and not await cancellation_registry.has_session_runtime(
         session_id
     ):
         raise HTTPException(status_code=404, detail="Session not found")
 
-    seal = await cancellation_registry.seal_session_for_hard_cancel(session_id)
+    async def verify_review():
+        def check(session):
+            if is_terminal_session(session) or len(session.get("iterations") or []) != expected_review_count:
+                raise HTTPException(status_code=409, detail="stop_precondition_failed")
+            return True
+        if await mutate_session(session_id, check) is None:
+            raise HTTPException(status_code=409, detail="stop_precondition_failed")
+
+    seal = await cancellation_registry.seal_session_for_hard_cancel(
+        session_id, precondition=verify_review if expected_review_count is not None else None)
     cancel_result = await cancellation_registry.request_hard_cancel(session_id)
 
     def _cancel(session: Dict[str, Any]):
@@ -1896,9 +1913,16 @@ async def stop_session(session_id: str, request: Request):
     """Hard-stop an active content generation session."""
     if "mode" in request.query_params:
         raise HTTPException(status_code=400, detail="Stop is always hard; use /pause for soft cancellation")
+    expected = request.query_params.get("expected_review_count")
+    try:
+        expected = int(expected) if expected is not None else None
+        if expected is not None and expected < 0:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid expected review count") from None
 
     completion_task = asyncio.create_task(
-        _hard_stop_session_runtime(session_id),
+        _hard_stop_session_runtime(session_id, expected_review_count=expected),
         name=f"session-hard-stop:{session_id}",
     )
     _track_session_hard_stop_task(completion_task)

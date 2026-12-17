@@ -10,6 +10,7 @@ import asyncio
 import logging
 import math
 import time
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
@@ -41,7 +42,7 @@ from content_events import (
     ContentStatus,
     ContentSubphase,
 )
-from context_budget import ContextBudgetExceeded
+from context_budget import ContextBudgetExceeded, RenderedCallBudget
 from deterministic_validation import DraftValidationResult, validate_generation_candidate
 from llm_routing import default_temperature_for_call, endpoint_id_call_kwargs
 from local_execution_policy import LocalExecutionPolicyError
@@ -52,7 +53,7 @@ from phrase_frequency_config import is_phrase_frequency_active
 from qa_bypass_engine import QABypassEngine
 from qa_response_schemas import QA_SCHEMA_EDITABLE, QA_SCHEMA_SIMPLE
 from qa_result_utils import provider_failure_kind
-from services.typesafe_client import is_typesafe_provider
+from services.decision_client import DecisionConfigurationError, build_decision_budget, is_decision_model
 from shared_context import CacheablePrompt
 from tool_loop_models import LoopScope, OutputContract, PayloadScope, ToolLoopEnvelope
 from tools.ai_json_cleanroom import make_loose_json_validate_options, validate_ai_json
@@ -537,6 +538,26 @@ IMPORTANT:
             state["edit_history"] = edit_history
         return state, questions
 
+    @staticmethod
+    def build_system_one_qa_admission_budget(
+        request: Any, model: str, *, provider_options: Optional[Dict[str, Any]] = None,
+        edit_history: Optional[str] = None,
+    ) -> RenderedCallBudget:
+        """Size the largest declared layer before the candidate is generated."""
+        budgets = []
+        for layer in request.qa_layers:
+            state, questions = QAEvaluationService.build_system_one_qa_payload(
+                content="", criteria=layer.criteria, layer_name=layer.name,
+                min_score=layer.min_score, deal_breaker_criteria=layer.deal_breaker_criteria,
+                original_request=request, edit_history=edit_history,
+            )
+            budgets.append(build_decision_budget(
+                state, questions, model, call_id="qa.evaluate_layer", provider_options=provider_options,
+            ))
+        if not budgets:
+            raise DecisionConfigurationError("Typed QA admission requires explicit QA layers.")
+        return max(budgets, key=lambda item: sum(component.tokens_estimate for component in item.components))
+
     async def _evaluate_content_with_system_one(
         self,
         *,
@@ -552,8 +573,10 @@ IMPORTANT:
         request_timeout: Optional[float],
         local_execution: Optional[Any],
         dispatch_route_ordinal: int,
+        endpoint_id: Optional[str] = None,
+        provider_options: Optional[Dict[str, Any]] = None,
     ) -> QAEvaluation:
-        """Score a layer with Jev, without generating prose or SmartEdit instructions."""
+        """Score a layer with a decision model, without prose or SmartEdit instructions."""
 
         state, questions = self.build_system_one_qa_payload(
             content=content,
@@ -574,6 +597,8 @@ IMPORTANT:
             dispatch_call_id="qa.evaluate_layer",
             dispatch_route_ordinal=dispatch_route_ordinal,
             cancellation_token=getattr(original_request, "_cancellation_token", None),
+            **endpoint_id_call_kwargs(endpoint_id),
+            **({"provider_options": provider_options} if provider_options else {}),
         )
         raw_score = float(evaluation.answers["quality_score"]["score"])
         top_level = len(SYSTEM_ONE_QA_SCORE_LEVELS) - 1
@@ -595,7 +620,7 @@ IMPORTANT:
             model=model,
             layer=layer_name,
             score=score,
-            feedback="scored_by_jev",
+            feedback="scored_by_jev" if (config.get_model_info(model, require_api_key=False) or {}).get("provider") == "typesafe" else "scored_by_decision_model",
             deal_breaker=deal_breaker,
             deal_breaker_reason=deal_breaker_reason,
             passes_score=score >= min_score,
@@ -674,13 +699,9 @@ IMPORTANT:
         Returns:
             QAEvaluation object with score and feedback
         """
-        try:
-            qa_provider = str(
-                (config.get_model_info(model, require_api_key=False) or {}).get("provider") or ""
-            )
-        except Exception:
-            qa_provider = ""
-        if is_typesafe_provider(qa_provider):
+        if is_decision_model(model):
+            if input_images or input_audios:
+                raise DecisionConfigurationError("Decision QA currently accepts text evidence only; media must not be discarded.")
             return await self._evaluate_content_with_system_one(
                 content=content,
                 criteria=criteria,
@@ -694,6 +715,8 @@ IMPORTANT:
                 request_timeout=request_timeout,
                 local_execution=local_execution,
                 dispatch_route_ordinal=dispatch_route_ordinal,
+                endpoint_id=endpoint_id,
+                provider_options=provider_options,
             )
 
         # Determine appropriate QA system prompt based on content type and request_edit_info
@@ -769,6 +792,13 @@ IMPORTANT:
 
         streamed_response_started = False
         stream_attempt = 0
+        evaluation_id = uuid.uuid4().hex
+
+        async def emit_evaluation_content(event: ContentEvent) -> None:
+            # A layer can be evaluated again after an edit within the same round.
+            event.data = {**(event.data or {}), "evaluation_id": evaluation_id}
+            await stream_callback(event)
+
 
         async def _generate_qa_response(json_schema: Optional[Dict[str, Any]]) -> str:
             """Call the configured QA model once and return its final text."""
@@ -844,7 +874,7 @@ IMPORTANT:
                         # its own subphase and is never inferred from text -
                         # it comes from the provider adapter.
                         streamed_labelled_chunk = True
-                        await stream_callback(
+                        await emit_evaluation_content(
                             chunk_template.chunk(
                                 chunk_text,
                                 is_thinking=is_thinking,
@@ -877,7 +907,7 @@ IMPORTANT:
                                     # itself: the caller classifies the failure
                                     # from THIS exception.
                                     try:
-                                        await stream_callback(
+                                        await emit_evaluation_content(
                                             _qa_content_filter_terminal_event(
                                                 chunk_template,
                                                 exc,
@@ -1004,6 +1034,7 @@ IMPORTANT:
                 enriched_payload = dict(payload or {})
                 enriched_payload.setdefault("qa_model", model)
                 enriched_payload.setdefault("qa_layer", layer_name)
+                enriched_payload["evaluation_id"] = evaluation_id
                 await tool_event_callback(event_type, enriched_payload)
 
             qa_tool_deadline = (

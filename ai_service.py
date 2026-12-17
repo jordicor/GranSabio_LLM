@@ -123,9 +123,21 @@ from provider_errors import (
 from provider_health import record_provider_failure, record_provider_success
 from request_timeouts import coerce_timeout_seconds, resolve_config_timeout
 from schema_utils import json_schema_to_pydantic
+from services.decision_client import (
+    LOCAL_PROVIDERS as DECISION_LOCAL_PROVIDERS,
+)
+from services.decision_client import (
+    build_decision_budget,
+    decision_transport,
+    is_decision_model,
+)
+from services.decision_client import (
+    evaluate as decision_evaluate,
+)
 from services.typesafe_client import (
     TypeSafeConfigurationError,
     TypeSafeEvaluation,
+    TypeSafeResponseError,
     build_system_one_budget,
     is_typesafe_provider,
 )
@@ -677,6 +689,55 @@ async def _close_provider_stream(stream: Any) -> None:
         await close()
 
 
+class _BudgetedNativeStream:
+    """Keep one reservation alive until the native stream finishes or closes."""
+
+    def __init__(self, stream, scope, budget, reservation, provider):
+        self.stream, self.scope = stream, scope
+        self.iterator = stream.__aiter__()
+        self.budget, self.reservation, self.provider = budget, reservation, provider
+        self.usage = None
+        self.terminal = False
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            chunk = await self.iterator.__anext__()
+            if self.provider == "openai":
+                response = getattr(chunk, "response", None)
+                if getattr(chunk, "type", None) in {"response.completed", "response.incomplete", "response.failed"}:
+                    self.usage = runtime_usage.normalize_usage(getattr(response, "usage", None))
+                    await self.budget.settle(self.reservation, self.usage)
+            else:
+                usage = getattr(chunk, "usage_metadata", None)
+                self.usage = runtime_usage.normalize_usage(usage)
+                candidates = getattr(chunk, "candidates", None) or []
+                self.terminal = self.terminal or any(getattr(candidate, "finish_reason", None) for candidate in candidates)
+                self.terminal = self.terminal or bool(getattr(getattr(chunk, "prompt_feedback", None), "block_reason", None))
+            return chunk
+        except StopAsyncIteration:
+            try:
+                if self.provider == "gemini" and self.terminal:
+                    await self.budget.settle(self.reservation, self.usage)
+            finally:
+                await self.aclose()
+            raise
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                await _close_provider_stream(self.stream)
+            finally:
+                await self.scope.__aexit__(None, None, None)
+
+
 class AIService:
     """Unified AI service for multiple providers"""
 
@@ -917,11 +978,9 @@ class AIService:
     def _assert_not_system_one_text_model(model: str) -> None:
         """Fail fast when a System One model is asked to generate text."""
 
-        resolved = resolve_model_catalog_entry(model, config.model_specs)
-        provider = str(resolved.get("catalog_provider") or resolved.get("provider") or "")
-        if is_typesafe_provider(provider):
+        if is_decision_model(model):
             raise TypeSafeConfigurationError(
-                f"TypeSafe model '{model}' is a System One evaluator and does not generate text. "
+                f"Decision model '{model}' is a System One evaluator and does not generate text. "
                 "Use evaluate_system_one."
             )
 
@@ -961,10 +1020,11 @@ class AIService:
         provider: str,
         model_id: str,
         local_execution: Optional["LocalExecutionRuntime"],
+        require_local_model: bool = False,
     ) -> None:
         """Verify one explicit normal-scope local route before its first SDK call."""
 
-        if endpoint is None or local_execution is not None:
+        if endpoint is None or (local_execution is not None and not require_local_model):
             return
         if not self._endpoint_accepts_local_provider(endpoint, provider):
             raise LocalExecutionPolicyError(
@@ -1012,6 +1072,8 @@ class AIService:
                     discovered_model, endpoint.availability
                 )
             ):
+                if require_local_model and (discovered_model.get("remote_model") or discovered_model.get("remote_host")):
+                    raise TypeSafeConfigurationError("The registered endpoint advertises a cloud-backed decision model.")
                 return
         raise LocalExecutionPolicyError(
             "local_model_not_announced",
@@ -1894,6 +1956,8 @@ class AIService:
             reserved = config.resolve_model_safe_output_tokens(
                 output_fallback_model or model_id
             ) or 0
+        if provider == "openai" and self._is_openai_responses_api_model(model_id):
+            reserved = max(OPENAI_RESPONSES_MIN_OUTPUT_TOKENS, reserved)
         return context_budget.RenderedCallBudget(
             provider=provider,
             model=model_id,
@@ -2037,7 +2101,7 @@ class AIService:
         """
 
         collected: List[str] = []
-        image_fields = {"image_url", "inline_data", "file_data", "input_audio"}
+        image_fields = {"image_url", "inline_data", "file_data", "input_audio", "audio_url"}
 
         def _visit(value: Any, *, field: Optional[str] = None) -> None:
             if field in image_fields:
@@ -2153,6 +2217,8 @@ class AIService:
             components.append(context_budget.PayloadComponent(
                 name="audios", chars=0, tokens_estimate=audio_tokens, kind="audio",
             ))
+        if provider == "openai" and self._is_openai_responses_api_model(model_id):
+            reserved_output_tokens = max(OPENAI_RESPONSES_MIN_OUTPUT_TOKENS, reserved_output_tokens or 0)
         budget = context_budget.RenderedCallBudget(
             provider=provider,
             model=model_id,
@@ -2205,9 +2271,13 @@ class AIService:
             context_budget.AdmissionDecision.CAPACITY_UNKNOWN,
         ) or hard_cap_exceeded
         if not must_stop:
+            if getattr(self, "provider_budget", None) is not None and self.provider_budget.policy.native_terms(provider, model_id):
+                self.provider_budget.admit(budget)
             return already_warned
 
         if mode == "observe" and not hard_cap_exceeded:
+            if getattr(self, "provider_budget", None) is not None and self.provider_budget.policy.native_terms(provider, model_id):
+                self.provider_budget.admit(budget)
             if not already_warned:
                 logger.warning(
                     "Tool-loop context admission warning (observe) at turn %d: "
@@ -3297,25 +3367,39 @@ class AIService:
         client: Optional[httpx.AsyncClient] = None,
         cancellation_token: Optional["CancellationToken"] = None,
         api_key: Optional[str] = None,
+        endpoint_id: Optional[str] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
     ) -> TypeSafeEvaluation:
-        """Evaluate typed System One questions. TypeSafe does not generate text."""
+        """Evaluate typed decisions through the catalog's protocol and admitted endpoint."""
 
-        catalog_model = str(model or "").strip()
+        if endpoint_id is not None and self._registered_local_endpoint(endpoint_id) is None:
+            raise TypeSafeConfigurationError(f"Unknown local decision endpoint '{endpoint_id}'.")
+        if endpoint_id is not None and local_execution is not None and dispatch_call_id:
+            admitted_endpoint = local_execution.manifest.route_for(dispatch_call_id, dispatch_route_ordinal).endpoint_id
+            if endpoint_id != admitted_endpoint:
+                raise TypeSafeConfigurationError("The requested decision endpoint differs from the admitted manifest.")
+        catalog_model, endpoint_id, endpoint = self._resolve_endpoint_scoped_catalog_model(
+            str(model or "").strip(), endpoint_id=endpoint_id, local_execution=local_execution,
+            dispatch_call_id=dispatch_call_id, dispatch_route_ordinal=dispatch_route_ordinal,
+        )
         if not catalog_model:
-            raise TypeSafeConfigurationError("An explicit TypeSafe model is required")
+            raise TypeSafeConfigurationError("An explicit decision model is required")
         try:
             model_info = config.get_model_info(catalog_model, require_api_key=False)
         except RuntimeError as exc:
             raise TypeSafeConfigurationError(str(exc)) from exc
         provider = str(model_info.get("provider") or "")
-        if not is_typesafe_provider(provider):
+        provider_budget = getattr(self, "provider_budget", None)
+        bounded_google_decision = (provider in {"google", "gemini"}
+                                   and model_info.get("decision_api") == {"protocol": "google_decisions"})
+        if provider_budget is not None and not (
+                (provider == "typesafe" and "decision_api" not in model_info) or bounded_google_decision):
+            from provider_budget import ProviderBudgetError
+
+            raise ProviderBudgetError("This decision destination has no configured spend bound.")
+        if not is_decision_model(model_info):
             raise TypeSafeConfigurationError(
-                f"Model '{catalog_model}' is not a TypeSafe System One model"
-            )
-        api_key = str(api_key if api_key is not None else model_info.get("api_key") or "").strip()
-        if not api_key:
-            raise TypeSafeConfigurationError(
-                "Missing API key for provider 'typesafe'. Set 'TYPESAFE_API_KEY' in your environment."
+                f"Model '{catalog_model}' is not a System One decision model"
             )
         model_id = str(model_info.get("model_id") or catalog_model)
         self._authorize_local_execution(
@@ -3324,42 +3408,78 @@ class AIService:
             dispatch_route_ordinal=dispatch_route_ordinal,
             provider=provider,
             model_id=model_id,
+            endpoint_id=endpoint_id,
         )
+        semaphore = None
+        if provider in DECISION_LOCAL_PROVIDERS:
+            try:
+                _, semaphore, endpoint = self._local_endpoint_transport(provider, endpoint_id)
+            except ValueError as exc:
+                raise TypeSafeConfigurationError(str(exc)) from exc
+        # Validate administrative destination and credentials before any discovery or dispatch.
+        legacy_typesafe = provider == "typesafe" and "decision_api" not in model_info
+        if legacy_typesafe:
+            if endpoint is not None:
+                raise TypeSafeConfigurationError("A remote decision model cannot use a local endpoint.")
+        else:
+            decision_transport(model_info, endpoint=endpoint, api_key=api_key)
         timeout_seconds = coerce_timeout_seconds(request_timeout)
         system_one_call_id = dispatch_call_id or "systemone.evaluate"
-        provider_budget = getattr(self, "provider_budget", None)
+
+        def emit_decision_usage(response_model: str, usage: Mapping[str, Any], status: str) -> None:
+            _last_admission_report.set(report)
+            extra = {**(usage_extra or {}), "requested_model": catalog_model,
+                     "response_model": response_model, "status": status}
+            if provider in {"google", "gemini"} and model_info.get("decision_api", {}).get("protocol") == "google_decisions":
+                extra.update(response_model=None, model_identity_source="request")
+            if endpoint is not None:
+                extra["endpoint_id"] = endpoint.endpoint_id
+            if provider == "openrouter" and "cost" in usage:
+                extra["provider_credits_usd"] = usage["cost"]
+                extra["cost_total_unknown"] = runtime_usage.provider_billed_cost(usage) is None
+            self._emit_usage(usage_callback, catalog_model, provider, usage, extra)
+
         async with self._provider_call_scope(
             cancellation_token, provider=provider, model_id=model_id, operation="systemone.evaluate",
         ):
             report = await self._admit_budget(
-                build_system_one_budget(
-                    state, questions, model_id, call_id=system_one_call_id,
+                build_decision_budget(
+                    state, questions, catalog_model, call_id=system_one_call_id, info=model_info,
+                    provider_options=provider_options,
                 ),
                 local_execution=local_execution,
             )
-            async with (provider_budget.system_one_dispatch(model=model_id, call_id=system_one_call_id)
+            async with (provider_budget.system_one_dispatch(model=model_id, call_id=system_one_call_id, provider=provider)
                   if provider_budget is not None else nullcontext()) as reservation:
-                result = await typesafe_evaluate(
-                    state,
-                    questions,
-                    model=model_id,
-                    timeout=timeout_seconds,
-                    api_key=api_key,
-                    client=client,
-                )
+                async with (self._local_endpoint_request_slot(semaphore) if semaphore is not None else nullcontext()):
+                    await self._verify_normal_local_endpoint_availability(
+                        endpoint=endpoint, provider=provider, model_id=model_id,
+                        local_execution=local_execution,
+                        require_local_model=True,
+                    )
+                    try:
+                        if legacy_typesafe:
+                            result = await typesafe_evaluate(
+                                state, questions, model=model_id, timeout=timeout_seconds,
+                                api_key=api_key or model_info.get("api_key"), client=client,
+                            )
+                        else:
+                            result = await decision_evaluate(
+                                state, questions, info=model_info, endpoint=endpoint,
+                                timeout=timeout_seconds, api_key=api_key, client=client,
+                                provider_options=provider_options,
+                            )
+                    except TypeSafeResponseError as exc:
+                        if exc.usage is not None:
+                            try:
+                                if provider_budget is not None:
+                                    await provider_budget.settle(reservation, exc.usage)
+                            finally:
+                                emit_decision_usage(exc.model or model_id, exc.usage, "failed")
+                        raise
                 if provider_budget is not None:
                     await provider_budget.settle(reservation, result.usage)
-        _last_admission_report.set(report)
-        extra_payload = {"requested_model": catalog_model}
-        if usage_extra:
-            extra_payload.update(usage_extra)
-        self._emit_usage(
-            usage_callback,
-            result.model,
-            provider,
-            result.usage,
-            extra_payload,
-        )
+        emit_decision_usage(result.model, result.usage, "success")
         return result
 
     async def generate_content(
@@ -4691,7 +4811,60 @@ class AIService:
             raise ValueError("OpenAI client not initialized")
         request_kwargs = request_kwargs or {}
         params = with_openai_cache_options(params)
-        return await self.openai_client.responses.create(**params, **request_kwargs)
+        client = self.openai_client
+        if getattr(self, "provider_budget", None) is not None:
+            if params.get("service_tier") in (None, "auto"):
+                params = {**params, "service_tier": "default"}
+            client = client.with_options(max_retries=0)
+        return await self._dispatch_native(
+            lambda: client.responses.create(**params, **request_kwargs),
+            provider="openai", model=model_id, max_tokens=params.get("max_output_tokens"),
+            tools=params.get("tools"), service_tier=params.get("service_tier"),
+            stream=bool(params.get("stream")),
+        )
+
+    async def _dispatch_native(self, create, *, provider, model, max_tokens,
+                               tools=None, service_tier=None, stream=False):
+        """Account each native HTTP attempt, without changing ordinary clients."""
+        budget = getattr(self, "provider_budget", None)
+        if budget is None:
+            return await create()
+        scope = budget.native_dispatch(provider=provider, model=model, max_tokens=max_tokens,
+                                       tools=tools, service_tier=service_tier)
+        reservation = await scope.__aenter__()
+        try:
+            response = await create()
+            if stream:
+                return _BudgetedNativeStream(response, scope, budget, reservation, provider)
+            usage = getattr(response, "usage" if provider == "openai" else "usage_metadata", None)
+            await budget.settle(reservation, runtime_usage.normalize_usage(usage))
+        except BaseException:
+            await scope.__aexit__(None, None, None)
+            raise
+        await scope.__aexit__(None, None, None)
+        return response
+
+    async def _create_gemini_content(self, *, model, contents, config, stream=False):
+        """Use native Gemini with the same per-attempt ledger as Responses."""
+        from google.genai import types
+
+        config = types.GenerateContentConfig.model_validate(config)
+        runtime_audio.validate_gemini_inline_size(contents, config)
+        if getattr(self, "provider_budget", None) is not None:
+            config = config.model_copy(deep=True)
+            options = config.http_options or types.HttpOptions()
+            options.retry_options = types.HttpRetryOptions(attempts=1)
+            config.http_options = options
+            if config.cached_content or config.response_modalities not in (None, [], ["TEXT"]):
+                from provider_budget import ProviderBudgetError
+                raise ProviderBudgetError("This native Gemini output/cache has no configured spend bound.")
+        models = self.google_new_client.aio.models
+        create = models.generate_content_stream if stream else models.generate_content
+        return await self._dispatch_native(
+            lambda: create(model=model, contents=contents, config=config),
+            provider="gemini", model=model, max_tokens=config.max_output_tokens,
+            tools=config.tools, stream=stream,
+        )
 
     async def _create_claude_message(
         self,
@@ -5247,6 +5420,12 @@ class AIService:
                 return converted
         if part_type == "input_image":
             return dict(part)
+        if part_type == "input_audio":
+            audio = part.get("input_audio")
+            if isinstance(audio, dict):
+                mime = {"mp3": "audio/mpeg", "m4a": "audio/mp4"}.get(audio["format"], "audio/"+audio["format"])
+                return {"type": "input_audio", "audio_url": f"data:{mime};base64,{audio['data']}"}
+            return dict(part)
         return None
 
     def _build_openai_responses_input_from_messages(
@@ -5516,8 +5695,18 @@ class AIService:
         code = _stringify_finish_reason(cls._obj_get(error_obj, "code", None))
         message_value = cls._obj_get(error_obj, "message", None)
         param_value = cls._obj_get(error_obj, "param", None)
-        message = str(message_value)[:500] if message_value else None
-        param = str(param_value)[:200] if param_value else None
+        def safe_detail(value: Any, limit: int) -> Optional[str]:
+            if not value:
+                return None
+            text = str(value)
+            # Data URL syntax is transport data, not language classification.
+            if "data:audio/" in text.lower():
+                return "[provider audio payload omitted]"
+            return text[:limit]
+
+        message = safe_detail(message_value, 500)
+        param = safe_detail(param_value, 200)
+        code = safe_detail(code, 200)
         return code, message, param
 
     @staticmethod
@@ -7057,6 +7246,8 @@ class AIService:
             if _tool_defs_serialized
             else []
         )
+        if json_schema:
+            revalidation_extra_texts.append(("json_schema", json.dumps(json_schema), "schema"))
         # Images ride inside ``messages`` for the whole loop; count their
         # estimated tokens as a fixed component of every revalidation.
         revalidation_image_tokens = (
@@ -7069,6 +7260,12 @@ class AIService:
 
         async def _single_attempt() -> Tuple[str, Dict[str, Any]]:
             nonlocal completed_turn
+            if getattr(self, "provider_budget", None) is not None and self.provider_budget.policy.native_terms(provider_key, model_id):
+                await self._admit_chat_call(provider=provider_key, model_id=model_id,
+                    call_id="ai_service.call_ai_with_validation_tools", prompt=prompt,
+                    system_prompt=system_prompt, reserved_output_tokens=max_tokens,
+                    audios=audios, images=images,
+                    extra_text_components=revalidation_extra_texts, shared_context=shared_context)
             # Only failures before a completed turn may restart the transcript:
             # turn handling appends assistant/tool/user messages to this list.
             messages: List[Dict[str, Any]] = copy.deepcopy(initial_messages)
@@ -9403,7 +9600,7 @@ class AIService:
                 provider="gemini",
                 model_id=model_id,
             )
-            call = self.google_new_client.aio.models.generate_content(**kwargs)
+            call = self._create_gemini_content(**kwargs)
             if request_timeout and request_timeout > 0:
                 return await asyncio.wait_for(call, timeout=float(request_timeout))
             return await call
@@ -9502,6 +9699,8 @@ class AIService:
         revalidation_extra_texts: List[Tuple[str, str, str]] = []
         if effective_system:
             revalidation_extra_texts.append(("system_instruction", effective_system, "system"))
+        if json_schema:
+            revalidation_extra_texts.append(("json_schema", json.dumps(json_schema), "schema"))
         if _tool_defs_serialized:
             revalidation_extra_texts.append(
                 ("tool_definitions", _tool_defs_serialized, "tool_defs")
@@ -9518,6 +9717,11 @@ class AIService:
 
         async def _single_attempt() -> Tuple[str, Dict[str, Any]]:
             nonlocal completed_turn
+            if getattr(self, "provider_budget", None) is not None and self.provider_budget.policy.native_terms("gemini", model_id):
+                await self._admit_chat_call(provider="gemini", model_id=model_id,
+                    call_id="ai_service.call_ai_with_validation_tools", prompt=prompt,
+                    reserved_output_tokens=max_tokens, audios=audios, images=images,
+                    extra_text_components=revalidation_extra_texts, shared_context=shared_context)
             # Only failures before a completed turn may restart the transcript:
             # turn handling appends content entries to this list.
             contents: List[Any] = copy.deepcopy(initial_contents)
@@ -10406,6 +10610,7 @@ class AIService:
             max_tokens,
             call_id="ai_service.call_ai_with_validation_tools",
         )
+        self._assert_not_system_one_text_model(catalog_model)
 
         # Resolve rounds budget. ``max_tool_rounds`` is the new parameter name;
         # older generator callers passed ``max_rounds`` so we default to the
@@ -11478,6 +11683,7 @@ class AIService:
                 dispatch_route_ordinal=dispatch_route_ordinal,
             )
         )
+        self._assert_not_system_one_text_model(catalog_model)
         model_info = config.get_model_info(catalog_model)
         if not model_info:
             raise ValueError(f"Unknown model: {model}")
@@ -12691,7 +12897,7 @@ class AIService:
 
             config = types.GenerateContentConfig(**config_params)
 
-            gemini_call = self.google_new_client.aio.models.generate_content(
+            gemini_call = self._create_gemini_content(
                 model=model_id,
                 contents=contents,
                 config=config
@@ -13013,7 +13219,8 @@ class AIService:
                 },
             )
             if adjusted_level:
-                return {"thinking_level": adjusted_level}
+                # Older GenAI SDKs forward new enum values (e.g. XHIGH) verbatim.
+                return {"thinking_level": adjusted_level.upper()}
             return None
 
         if thinking_budget_tokens is not None:
@@ -13492,7 +13699,7 @@ class AIService:
                         prompt="Hello",
                         reserved_output_tokens=route.params.get("max_tokens", 5),
                     )
-                    await self.google_new_client.aio.models.generate_content(
+                    await self._create_gemini_content(
                         model=route.model,
                         contents="Hello",
                         config={"max_output_tokens": route.params.get("max_tokens", 5)},
@@ -14372,7 +14579,8 @@ class AIService:
 
             config = types.GenerateContentConfig(**config_params)
 
-            stream_call = self.google_new_client.aio.models.generate_content_stream(
+            stream_call = self._create_gemini_content(
+                stream=True,
                 model=model_id,
                 contents=contents,
                 config=config

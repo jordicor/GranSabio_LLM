@@ -130,7 +130,7 @@ from .security import (
 # Reject oversized request bodies before parsing (audit API-02)
 app.add_middleware(
     RequestBodyLimitMiddleware,
-    attachment_max_bytes=config.ATTACHMENTS.max_size_bytes,
+    attachment_max_bytes=max(config.ATTACHMENTS.max_size_bytes, config.ATTACHMENTS.max_audio_size_bytes),
 )
 # Starlette prepends middleware: reject prohibited clients before reading a body.
 app.add_middleware(CrossSiteRequestGuardMiddleware)

@@ -15,6 +15,7 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
+from ai_runtime.audio import AUDIO_MIME_FORMATS
 from services.attachment_types import (
     AttachmentTooLargeError,
     AttachmentValidationError,
@@ -120,17 +121,16 @@ class AttachmentUrlFetcher:
                         raise AttachmentValidationError(f"URL responded with HTTP {response.status_code}")
 
                     declared_size = self.extract_declared_size(response)
-                    if declared_size is not None and declared_size > self.settings.max_size_bytes:
+                    declared_mime = self.extract_declared_mime(response)
+                    filename = self.resolve_filename_from_response(current_parsed, response, declared_mime)
+                    size_limit = (self.settings.max_audio_size_bytes
+                                  if (declared_mime or mimetypes.guess_type(filename)[0] or "").lower() in AUDIO_MIME_FORMATS
+                                  else self.settings.max_size_bytes)
+                    if declared_size is not None and declared_size > size_limit:
                         raise AttachmentTooLargeError(
-                            f"Attachment exceeds allowed size of {self.settings.max_size_bytes} bytes"
+                            f"Attachment exceeds allowed size of {size_limit} bytes"
                         )
 
-                    declared_mime = self.extract_declared_mime(response)
-                    filename = self.resolve_filename_from_response(
-                        current_parsed,
-                        response,
-                        declared_mime,
-                    )
                     fetched = FetchedAttachmentStream(
                         url=current_url,
                         parsed=current_parsed,

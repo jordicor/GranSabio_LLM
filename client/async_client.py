@@ -333,10 +333,14 @@ class AsyncGranSabioClient:
         state: Any,
         questions: Dict[str, Any],
         model: str,
+        *,
+        endpoint_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Evaluate typed System One questions. Does not create a generation session."""
 
         payload: Dict[str, Any] = {"state": state, "questions": questions, "model": model}
+        if endpoint_id is not None:
+            payload["endpoint_id"] = endpoint_id
         async with await self._request("POST", "/systemone", json_data=payload) as response:
             body = await self._read_json(response, "/systemone")
             if response.status != 200:

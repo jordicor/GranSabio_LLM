@@ -216,6 +216,21 @@ async def test_request_body_limit_rejects_before_application_parsing(
         assert (b"x-max-body-bytes", b"100") in sent[0]["headers"]
 
 
+async def test_body_limit_preserves_mid_body_disconnect():
+    from starlette.requests import Request, ClientDisconnect
+
+    events = iter([{"type":"http.request","body":b"{}","more_body":True}, {"type":"http.disconnect"}])
+    async def receive():
+        return next(events)
+    async def send(message):
+        pass
+    async def inner(scope, receive, send):
+        with pytest.raises(ClientDisconnect):
+            await Request(scope, receive=receive).json()
+    await security.RequestBodyLimitMiddleware(inner)(
+        {"type":"http","method":"POST","path":"/generate","headers":[]},receive,send)
+
+
 def test_security_headers_are_added_to_successful_responses() -> None:
     client = TestClient(_ok_app(security.SecurityHeadersMiddleware))
 

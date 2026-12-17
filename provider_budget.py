@@ -26,10 +26,12 @@ from ai_runtime.openrouter_provider_options import (
     validate_openrouter_provider_options,
 )
 from context_budget import ContextAdmissionError, RenderedCallBudget
+from native_budget_policy import native_model_policies, typesafe_budget_identity, typesafe_budget_models
 
 MICRO_USD = Decimal(1_000_000)
 SUPPORTED_CALLS = frozenset({"ai_service.generate_content", "ai_service.generate_content_stream"})
 SYSTEM_ONE_CALLS = frozenset({"systemone.evaluate", "qa.evaluate_layer", "preflight.validate"})
+NATIVE_CALLS = SUPPORTED_CALLS | {"ai_service.call_ai_with_validation_tools", "tool_loop.revalidation"}
 
 
 class ProviderBudgetError(ContextAdmissionError):
@@ -70,8 +72,13 @@ class BudgetPolicy:
     typesafe_model: str = ""
     typesafe_input_usd_per_million: Decimal = Decimal("0")
     typesafe_max_input_tokens: int = 0
+    google_decision_model: str = ""
+    google_decision_input_usd_per_million: Decimal = Decimal("0")
+    google_decision_max_input_tokens: int = 0
+    native_models_json: str = ""
 
     def __post_init__(self) -> None:
+        native_model_policies(self.native_models_json)
         if not self.path.is_absolute():
             raise ValueError("PROVIDER_BUDGET_LEDGER_PATH must be absolute.")
         if (not self.model or len(self.model) > 256 or any(character.isspace() for character in self.model)
@@ -86,14 +93,38 @@ class BudgetPolicy:
             if type(value) is not int or not 0 < value <= 100_000_000:
                 raise ValueError("Provider budget requires explicit positive token ceilings.")
         if self.typesafe_model:
-            if (len(self.typesafe_model) > 256
-                    or any(character.isspace() or ord(character) < 32 for character in self.typesafe_model)
-                    or _decimal(self.typesafe_input_usd_per_million) <= 0
+            typesafe_budget_models(self.typesafe_model)
+            if (_decimal(self.typesafe_input_usd_per_million) <= 0
                     or type(self.typesafe_max_input_tokens) is not int
                     or not 0 < self.typesafe_max_input_tokens <= 100_000_000):
-                raise ValueError("TypeSafe budget requires one model, a positive input tariff and token ceiling.")
+                raise ValueError("TypeSafe budget requires a positive input tariff and token ceiling.")
         elif self.typesafe_input_usd_per_million != 0 or self.typesafe_max_input_tokens != 0:
             raise ValueError("TypeSafe budget settings require an explicit model.")
+        if self.google_decision_model:
+            if (len(self.google_decision_model) > 256
+                    or any(character.isspace() or ord(character) < 32 for character in self.google_decision_model)
+                    or _decimal(self.google_decision_input_usd_per_million) <= 0
+                    or type(self.google_decision_max_input_tokens) is not int
+                    or not 0 < self.google_decision_max_input_tokens <= 100_000_000):
+                raise ValueError("Google Decisions budget requires one model, a positive tariff and token ceiling.")
+        elif self.google_decision_input_usd_per_million != 0 or self.google_decision_max_input_tokens != 0:
+            raise ValueError("Google Decisions budget settings require an explicit model.")
+
+    def decision_terms(self, provider: str) -> tuple[tuple[str, ...], Decimal, int] | None:
+        """Return the explicitly authorized native decision models and bounds."""
+        if provider == "typesafe" and self.typesafe_model:
+            return (typesafe_budget_models(self.typesafe_model), self.typesafe_input_usd_per_million,
+                    self.typesafe_max_input_tokens)
+        if provider in {"google", "gemini"} and self.google_decision_model:
+            return ((self.google_decision_model,), self.google_decision_input_usd_per_million,
+                    self.google_decision_max_input_tokens)
+        return None
+
+    def native_terms(self, provider: str, model: str) -> dict | None:
+        """Return a configured native generation entry, separate from Decisions."""
+        provider = "gemini" if provider == "google" else provider
+        return next((row for row in native_model_policies(self.native_models_json)
+                     if row["provider"] == provider and row["model"] == model), None)
 
     @classmethod
     def from_config(cls, settings: Any) -> BudgetPolicy | None:
@@ -109,7 +140,12 @@ class BudgetPolicy:
             typesafe_model=getattr(settings, "PROVIDER_BUDGET_TYPESAFE_MODEL", ""),
             typesafe_input_usd_per_million=_decimal(
                 getattr(settings, "PROVIDER_BUDGET_TYPESAFE_INPUT_USD_PER_MILLION", "") or "0"),
-            typesafe_max_input_tokens=getattr(settings, "PROVIDER_BUDGET_TYPESAFE_MAX_INPUT_TOKENS", 0))
+            typesafe_max_input_tokens=getattr(settings, "PROVIDER_BUDGET_TYPESAFE_MAX_INPUT_TOKENS", 0),
+            google_decision_model=getattr(settings, "PROVIDER_BUDGET_GOOGLE_DECISION_MODEL", ""),
+            google_decision_input_usd_per_million=_decimal(
+                getattr(settings, "PROVIDER_BUDGET_GOOGLE_DECISION_INPUT_USD_PER_MILLION", "") or "0"),
+            google_decision_max_input_tokens=getattr(settings, "PROVIDER_BUDGET_GOOGLE_DECISION_MAX_INPUT_TOKENS", 0),
+            native_models_json=getattr(settings, "PROVIDER_BUDGET_NATIVE_MODELS_JSON", ""))
 
     def signature(self) -> str:
         signature = {"version": 1, "limit_micro_usd": _micro(self.limit_usd), "model": self.model,
@@ -121,11 +157,21 @@ class BudgetPolicy:
         # TypeSafe requires the same explicit, offline transition as any tariff change.
         if self.typesafe_model:
             signature["typesafe"] = {
-                "model": self.typesafe_model,
+                **typesafe_budget_identity(self.typesafe_model),
                 "input_usd_per_million": str(self.typesafe_input_usd_per_million),
                 "max_input_tokens": self.typesafe_max_input_tokens,
                 "output_usd_per_million": "0",
             }
+        if self.google_decision_model:
+            signature["google_decisions"] = {
+                "model": self.google_decision_model,
+                "input_usd_per_million": str(self.google_decision_input_usd_per_million),
+                "max_input_tokens": self.google_decision_max_input_tokens,
+                "output_usd_per_million": "0",
+            }
+        native = native_model_policies(self.native_models_json)
+        if native:
+            signature["native_models"] = native
         return json.dumps(signature, sort_keys=True, ensure_ascii=False)
 
 
@@ -135,6 +181,7 @@ class Reservation:
     output_tokens_limit: int
     upper_micro_usd: int
     provider: str = "openrouter"
+    model: str = ""
 
 
 class ProviderBudget:
@@ -257,14 +304,30 @@ class ProviderBudget:
 
     def validate(self, budget: RenderedCallBudget) -> None:
         self._admitted.set(None)
-        if budget.provider == "typesafe":
-            if (not self.policy.typesafe_model or budget.model != self.policy.typesafe_model
+        native = self.policy.native_terms(budget.provider, budget.model)
+        if native is not None:
+            if (budget.call_id not in NATIVE_CALLS or not budget.components
+                    or any(type(c.tokens_estimate) is not int or c.tokens_estimate < 0
+                           or type(c.chars) is not int or c.chars < 0 for c in budget.components)
+                    or any(c.kind not in {"system", "message", "schema", "framing", "audio", "tool_defs"}
+                           for c in budget.components)
+                    or type(budget.reserved_output_tokens) is not int
+                    or not 0 < budget.reserved_output_tokens <= native["max_output_tokens"]
+                    or sum(c.tokens_estimate for c in budget.components) > native["max_input_tokens"]):
+                raise ProviderBudgetError("This native generation payload has no configured spend bound.")
+            return
+        if budget.provider in {"typesafe", "google", "gemini"}:
+            terms = self.policy.decision_terms(budget.provider)
+            model = (budget.model.removeprefix("google::").removeprefix("gemini::")
+                     if budget.provider in {"google", "gemini"} else budget.model)
+            if (terms is None or model not in terms[0]
                     or budget.call_id not in SYSTEM_ONE_CALLS
+                    or (budget.provider in {"google", "gemini"} and budget.framing != "decision")
                     or budget.reserved_output_tokens != 0 or budget.thinking_budget_tokens
                     or any(component.kind != "message" for component in budget.components)
                     or not budget.components
                     or sum(component.tokens_estimate for component in budget.components)
-                    > self.policy.typesafe_max_input_tokens):
+                    > terms[2]):
                 raise ProviderBudgetError("This System One capability has no configured spend bound.")
             return
         if (budget.provider != "openrouter" or budget.model != self.policy.model
@@ -285,17 +348,24 @@ class ProviderBudget:
         # Count the rendered messages/schema, with byte-level and framing margin.
         # This is deliberately wider than the normal token estimate, but a
         # small prompt no longer reserves an entire million-token window.
-        input_bound = min(self.policy.max_input_tokens, 512 + sum(
+        native = self.policy.native_terms(budget.provider, budget.model)
+        max_input = native["max_input_tokens"] if native else self.policy.max_input_tokens
+        input_bound = min(max_input, 512 + sum(
             max(2 * c.tokens_estimate,
                 len(c.text.encode("utf-8")) if c.text is not None else 4 * c.chars)
             for c in budget.components
         ))
-        self._admitted.set((budget.provider, budget.model, budget.call_id,
+        model = (budget.model.removeprefix("google::").removeprefix("gemini::")
+                 if budget.provider in {"google", "gemini"} else budget.model)
+        self._admitted.set((budget.provider, model, budget.call_id,
                             budget.reserved_output_tokens, input_bound))
 
     def require_operation(self, provider: str, model: str, operation: str) -> None:
-        if (provider == "typesafe" and self.policy.typesafe_model
-                and model == self.policy.typesafe_model and operation == "systemone.evaluate"):
+        if self.policy.native_terms(provider, model) is not None and operation in {
+                "generate_content", "generate_content_stream", "tool_loop_generation"}:
+            return
+        terms = self.policy.decision_terms(provider)
+        if terms is not None and model in terms[0] and operation == "systemone.evaluate":
             return
         if (provider != "openrouter" or model != self.policy.model
                 or ("ai_service." + operation not in SUPPORTED_CALLS and operation != "tool_loop_generation")):
@@ -401,7 +471,7 @@ class ProviderBudget:
 
     def _reserve(self, model: str, output_tokens_limit: int, upper: int,
                  *, provider: str = "openrouter") -> Reservation:
-        reservation = Reservation(str(uuid.uuid4()), output_tokens_limit, upper, provider)
+        reservation = Reservation(str(uuid.uuid4()), output_tokens_limit, upper, provider, model)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -440,16 +510,46 @@ class ProviderBudget:
             yield reservation
 
     @asynccontextmanager
-    async def system_one_dispatch(self, *, model: str, call_id: str) -> AsyncIterator[Reservation]:
+    async def native_dispatch(self, *, provider: str, model: str, max_tokens: int,
+                              tools: Any = None, service_tier: Any = None) -> AsyncIterator[Reservation]:
+        """Reserve each native HTTP attempt against a matching rendered admission."""
+        admitted = self._admitted.get()
+        self._admitted.set(None)
+        terms = self.policy.native_terms(provider, model)
+        if (terms is None or admitted is None or admitted[:2] != (provider, model)
+                or type(max_tokens) is not int or not 0 < max_tokens <= admitted[3]
+                or service_tier not in (None, "default", "standard", "flex")):
+            raise ProviderBudgetError("The native dispatch lacks a matching bounded admission.")
+        for tool in tools or []:
+            if hasattr(tool, "model_dump"):
+                tool = tool.model_dump(exclude_none=True)
+            if not isinstance(tool, Mapping):
+                raise ProviderBudgetError("Invalid native tool definition.")
+            if provider == "openai":
+                if tool.get("type") != "function" or tool.get("name") not in {"validate_draft", "audit_accent"}:
+                    raise ProviderBudgetError("Paid or external tools have no configured spend bound.")
+            else:
+                functions = tool.get("function_declarations")
+                if (set(tool) != {"function_declarations"} or not functions
+                        or any(f.get("name") not in {"validate_draft", "audit_accent"} for f in functions)):
+                    raise ProviderBudgetError("Paid or external tools have no configured spend bound.")
+        upper = _micro(Decimal(2) * (Decimal(admitted[4]) * Decimal(terms["input_usd_per_million"])
+                         + Decimal(max_tokens) * Decimal(terms["output_usd_per_million"])) / MICRO_USD)
+        async with self._attempt_scope(partial(self._reserve, model, max_tokens, upper, provider=provider)) as reservation:
+            yield reservation
+
+    @asynccontextmanager
+    async def system_one_dispatch(self, *, model: str, call_id: str,
+                                  provider: str = "typesafe") -> AsyncIterator[Reservation]:
         """Charge one typed request to the existing shared ceiling, without text output."""
         admitted = self._admitted.get()
         self._admitted.set(None)
-        self.require_operation("typesafe", model, "systemone.evaluate")
-        if admitted is None or admitted[:4] != ("typesafe", model, call_id, 0):
+        self.require_operation(provider, model, "systemone.evaluate")
+        terms = self.policy.decision_terms(provider)
+        if terms is None or admitted is None or admitted[:4] != (provider, model, call_id, 0):
             raise ProviderBudgetError("The provider dispatch lacks a matching bounded admission.")
-        upper = _micro(Decimal(2) * Decimal(self.policy.typesafe_max_input_tokens)
-                       * self.policy.typesafe_input_usd_per_million / MICRO_USD)
-        async with self._attempt_scope(partial(self._reserve, model, 0, upper, provider="typesafe")) as reservation:
+        upper = _micro(Decimal(2) * Decimal(terms[2]) * terms[1] / MICRO_USD)
+        async with self._attempt_scope(partial(self._reserve, model, 0, upper, provider=provider)) as reservation:
             yield reservation
 
     @asynccontextmanager
@@ -504,7 +604,24 @@ class ProviderBudget:
         bounds_broken = complete_counts and (counts[0] > self.policy.max_input_tokens
                                               or counts[1] > reservation.output_tokens_limit)
         basis = ("actual" if byok is not None else "conservative") if complete else None
-        if reservation.provider == "typesafe":
+        terms = self.policy.decision_terms(reservation.provider)
+        native = self.policy.native_terms(reservation.provider, reservation.model)
+        if native is not None:
+            input_tokens, output_tokens = _field(usage, "input_tokens"), _field(usage, "output_tokens")
+            complete_counts = all(type(value) is int and value >= 0 for value in (input_tokens, output_tokens))
+            total = _field(usage, "total_tokens")
+            complete_counts = complete_counts and (total is None or (
+                type(total) is int and total == input_tokens + output_tokens))
+            counts = [input_tokens, output_tokens, input_tokens + output_tokens] if complete_counts else [None]*3
+            complete = complete_counts
+            observed = (_micro((Decimal(input_tokens) * Decimal(native["input_usd_per_million"])
+                               + Decimal(output_tokens) * Decimal(native["output_usd_per_million"])) / MICRO_USD)
+                        if complete else None)
+            bounds_broken = complete_counts and (input_tokens > native["max_input_tokens"]
+                                                 or output_tokens > reservation.output_tokens_limit)
+            account_cost = upstream_cost = byok = None
+            basis = "conservative" if complete else None
+        elif terms is not None:
             # Native input usage plus the explicitly verified tariff is a
             # conservative catalog estimate, never a claimed invoice amount.
             input_tokens = _field(usage, "input_tokens")
@@ -514,9 +631,10 @@ class ProviderBudget:
             counts = ([input_tokens, output_tokens, input_tokens + output_tokens]
                       if complete_counts else [None, None, None])
             complete = complete_counts
-            observed = (_micro(Decimal(input_tokens) * self.policy.typesafe_input_usd_per_million / MICRO_USD)
+            observed = (_micro(Decimal(input_tokens) * terms[1] / MICRO_USD)
                         if complete else None)
-            bounds_broken = complete_counts and input_tokens > self.policy.typesafe_max_input_tokens
+            bounds_broken = complete_counts and (
+                input_tokens > terms[2] or (reservation.provider in {"google", "gemini"} and output_tokens != 0))
             account_cost = upstream_cost = byok = None
             basis = "conservative" if complete else None
         bounds_broken = bounds_broken or (observed is not None and observed > reservation.upper_micro_usd)

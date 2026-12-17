@@ -190,7 +190,8 @@ async def test_late_join_snapshot_respects_visibility(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_manager_passes_visibility_to_the_snapshot(monkeypatch):
+@pytest.mark.parametrize("phases,with_content", [({"status"}, False), ({"status", "generation"}, True)])
+async def test_manager_passes_visibility_to_the_snapshot(monkeypatch, phases, with_content):
     captured = {}
 
     async def _fake_status(project_id, *, include_content_snapshot=False, visibility=Visibility.FULL):
@@ -203,7 +204,7 @@ async def test_manager_passes_visibility_to_the_snapshot(monkeypatch):
 
     project_id = f"test-project-{uuid4()}"
     await cancellation_registry.begin_project_admission(project_id)
-    manager = ProjectStreamManager(project_id, {"status"}, Visibility.CANONICAL)
+    manager = ProjectStreamManager(project_id, phases, Visibility.CANONICAL)
     stream = manager.stream()
     try:
         await stream.__anext__()  # connected
@@ -212,5 +213,5 @@ async def test_manager_passes_visibility_to_the_snapshot(monkeypatch):
         await stream.aclose()
 
     assert snapshot_event["type"] == "status_snapshot"
-    assert captured["include_content_snapshot"] is True
+    assert captured["include_content_snapshot"] is with_content
     assert captured["visibility"] == Visibility.CANONICAL

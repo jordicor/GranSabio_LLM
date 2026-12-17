@@ -79,12 +79,12 @@ def audio_support_info(*, specs: Mapping[str, Any], provider: str, model_id: str
     """Describe model evidence separately from the implemented engine transport."""
     provider = normalize_provider(provider)
     state = model_supports(specs=specs, provider=provider, model_id=model_id, capability="audio_input")
-    transport = provider in {"openrouter", "gemini"} or (
-        provider == "openai" and not model_uses_responses_api(provider, model_id, specs)
-    )
+    transport = provider in {"openrouter", "gemini", "openai"}
     if provider == "openrouter" and model_id.endswith(":batch"):
         transport = False  # Inline audio is not supported by ordinary OpenRouter Batch.
     formats = ["wav", "mp3"] if provider == "openai" else list(_CANONICAL_MIME)
+    if provider == "openai" and model_uses_responses_api(provider, model_id, specs):
+        formats = ["wav", "mp3", "m4a", "ogg"]
     declared = state.details.get("formats")
     if isinstance(declared, list):
         formats = [fmt for fmt in formats if fmt in declared]
@@ -99,13 +99,20 @@ def validate_audio_model(audios: Sequence[Any], *, specs: Mapping[str, Any], pro
     """Reject absent evidence, unsupported transports and formats without fallback."""
     if not audios:
         return
+    provider = normalize_provider(provider)
     info = audio_support_info(specs=specs, provider=provider, model_id=model_id)
     if not info["available"]:
         code = "audio_input_unsupported" if info["support"] == "unsupported" else "audio_capability_unknown"
         if not info["transport_available"]:
             code = "audio_transport_unsupported"
         raise AudioInputError(code, f"Audio input is not available for model '{model_id}'.", model=model_id, **info)
+    if provider == "gemini" and (sum(len(audio.base64_data) for audio in audios) > 20_000_000
+                                 or sum(audio.duration_seconds for audio in audios) > 9.5 * 3600):
+        raise AudioInputError("audio_too_large", "Gemini inline requests allow 20 MB including text and encoded media, and 9.5 hours of audio. Use smaller MP3 or OGG files.")
     for audio in audios:
+        if provider == "openai" and model_uses_responses_api(provider, model_id, specs):
+            if audio.duration_seconds > 1200 or len(audio.base64_data) + 32 > 50 * 1024 * 1024:
+                raise AudioInputError("audio_too_large", "OpenAI inline audio allows 20 minutes and a 50 MiB encoded recording. Use MP3 or OGG for larger files.")
         if audio.format not in info["formats"]:
             raise AudioInputError("audio_format_unsupported", f"Audio format '{audio.format}' is not supported by this route.", model=model_id, formats=info["formats"])
 
@@ -136,3 +143,17 @@ def build_gemini_audio_parts(audios: Sequence[Any]) -> list[Any]:
 
     return [types.Part.from_bytes(data=base64.b64decode(audio.base64_data), mime_type=audio.mime_type)
             for audio in audios]
+
+
+def validate_gemini_inline_size(contents: Any, config: Any) -> None:
+    """Bound the full serialized inline payload, including text, schema and tools."""
+    import json
+
+    def encode(value: Any) -> Any:
+        if isinstance(value, bytes):
+            return base64.b64encode(value).decode("ascii")
+        return value.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+    payload = json.dumps({"contents": contents, "config": config}, default=encode)
+    if len(payload.encode("utf-8")) > 20_000_000:
+        raise AudioInputError("audio_too_large", "Gemini inline requests allow 20 MB for text, encoded media and configuration combined. Use smaller MP3 or OGG files.")

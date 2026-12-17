@@ -121,6 +121,64 @@ async def test_system_one_dispatch_requires_exact_model_and_consumes_admission(t
             pytest.fail("Admission cannot be reused.")
 
 
+async def test_typesafe_pins_share_spend_but_cannot_reuse_another_models_admission(tmp_path):
+    old = ProviderBudget(system_one_policy(tmp_path))
+    models = ("jev-latest", "jev-1.14.0", "jev-1.16.0")
+    selected = replace(old.policy, typesafe_model=",".join(models))
+    with pytest.raises(ValueError, match="differs"):
+        ProviderBudget(selected)
+    old.transition_policy(selected, expected_signature=old.policy.signature(), reason="Authorize pinned Jev.")
+    ledger = ProviderBudget(selected)
+    for denied in ("jev-1.16", "jev-1.13.0", selected.typesafe_model):
+        with pytest.raises(ProviderBudgetError):
+            ledger.admit(replace(system_one_budget(), model=denied))
+    ledger.admit(replace(system_one_budget(), model=models[1]))
+    with pytest.raises(ProviderBudgetError, match="matching"):
+        async with ledger.system_one_dispatch(model=models[2], call_id="qa.evaluate_layer"):
+            pytest.fail("A different pinned model cannot spend this admission.")
+    for model in models:
+        ledger.admit(replace(system_one_budget(), model=model))
+        async with ledger.system_one_dispatch(model=model, call_id="qa.evaluate_layer") as reservation:
+            await ledger.settle(reservation, {"input_tokens": 1000, "output_tokens": 3})
+    assert [row["model"] for row in rows(ledger)] == list(models)
+    assert ledger.summary()["accounted_micro_usd"] == 126
+
+
+async def test_google_decisions_share_ledger_and_preserve_earlier_attempts(tmp_path):
+    old = ProviderBudget(system_one_policy(tmp_path))
+    await old.settle(old.reserve(100), raw_usage())
+    before = rows(old)
+    selected = replace(old.policy, google_decision_model="gemini-decision-2",
+                       google_decision_input_usd_per_million=Decimal("0.10"),
+                       google_decision_max_input_tokens=262144)
+    budget = call_budget(provider="google", model="google::gemini-decision-2", framing="decision",
+                         call_id="qa.evaluate_layer", reserved_output_tokens=0)
+    with pytest.raises(ProviderBudgetError):
+        old.admit(budget)
+    with pytest.raises(ValueError, match="differs"):
+        ProviderBudget(selected)
+    old.transition_policy(selected, expected_signature=old.policy.signature(), reason="Enable Google decision QA.")
+    ledger = ProviderBudget(selected)
+    ledger.admit(budget)
+    async with ledger.system_one_dispatch(provider="google", model="gemini-decision-2", call_id="qa.evaluate_layer") as reservation:
+        assert reservation.upper_micro_usd == 52429
+        await ledger.settle(reservation, {"input_tokens": 1234, "output_tokens": 0})
+    assert rows(ledger)[:-1] == before
+    assert rows(ledger)[-1]["accounted_micro_usd"] == 124
+    assert rows(ledger)[-1]["state"] == "settled"
+    assert json.loads(selected.signature())["typesafe"] == json.loads(old.policy.signature())["typesafe"]
+    with pytest.raises(ProviderBudgetError):
+        ledger.require_operation("google", "gemini-decision-1", "systemone.evaluate")
+    with pytest.raises(ProviderBudgetError):
+        ledger.require_operation("google", "gemini-decision-2", "generate_content")
+    ledger.admit(budget)
+    with pytest.raises(asyncio.CancelledError):
+        async with ledger.system_one_dispatch(provider="google", model="gemini-decision-2", call_id="qa.evaluate_layer"):
+            raise asyncio.CancelledError()
+    assert rows(ledger)[-1]["state"] == "uncertain"
+    assert ProviderBudget(selected).summary()["accounted_micro_usd"] == ledger.summary()["accounted_micro_usd"]
+
+
 @pytest.mark.parametrize("input_tokens", [None, True, 1.5, "120", 32769])
 async def test_system_one_usage_keeps_uncertain_reserve_and_halts_on_overflow(tmp_path, input_tokens):
     ledger = ProviderBudget(system_one_policy(tmp_path))

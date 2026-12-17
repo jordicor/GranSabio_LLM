@@ -88,6 +88,9 @@
 
   function normalizePricing(raw = {}) {
     const pricing = {};
+    if (Object.prototype.hasOwnProperty.call(raw, "per_request")) {
+      pricing.per_request = raw.per_request === null ? null : (finiteNumber(raw.per_request) ?? null);
+    }
     const input = finiteNumber(
       raw.input_per_million ??
         raw.input ??
@@ -182,7 +185,9 @@
     const enabled = entry.enabled !== undefined ? Boolean(entry.enabled) : true;
 
     return {
-      id: modelId,
+      id: String(entry.key ?? modelId),
+      key: String(entry.key ?? modelId),
+      model_id: modelId,
       provider,
       name,
       description: entry.description || "",

@@ -37,7 +37,7 @@ async def resolve_audio_inputs(request: ContentRequest, manager: Any, config_obj
             if record.mime_type not in AUDIO_MIME_FORMATS:
                 raise AudioInputError("audio_format_unsupported", "Referenced attachment is not supported audio.")
             total_bytes += record.size_bytes
-            if total_bytes > config_obj.ATTACHMENTS.max_size_bytes:
+            if total_bytes > config_obj.ATTACHMENTS.max_audio_size_bytes:
                 raise HTTPException(413, {"code": "audio_too_large", "message": "Combined audio exceeds the attachment size limit."})
             data = await asyncio.to_thread(resolved.binary_path.read_bytes)
             if len(data) != record.size_bytes or hashlib.sha256(data).hexdigest() != record.sha256:

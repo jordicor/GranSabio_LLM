@@ -234,14 +234,15 @@ async def get_model_info(model_name: str):
     model_data = resolved["model_data"] or {}
     from ai_runtime.audio import audio_support_info
     catalog_provider = str(resolved["catalog_provider"] or "")
-    if catalog_provider == "chatgpt":
-        model_data = {**model_data, **config.get_subscription_capacity_metadata(model_name)}
+    if catalog_provider in {"chatgpt", "typesafe"}:
+        model_data = {**model_data, **config.get_model_capacity_metadata(model_name)}
     provider_has_key = {
         "openai": bool(config.OPENAI_API_KEY),
         "anthropic": bool(config.ANTHROPIC_API_KEY),
         "google": bool(config.GOOGLE_API_KEY),
         "xai": bool(config.XAI_API_KEY),
         "openrouter": bool(config.OPENROUTER_API_KEY),
+        "typesafe": bool(config.TYPESAFE_API_KEY),
         "minimax": bool(config.MINIMAX_API_KEY),
         "moonshot": bool(config.MOONSHOT_API_KEY),
         "ollama": True,

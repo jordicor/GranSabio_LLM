@@ -13,6 +13,8 @@ from typing import Any, Dict
 
 from fastapi import HTTPException, Request
 
+from services.decision_client import DecisionConfigurationError
+
 from . import context_preflight
 from .app_state import app
 
@@ -27,5 +29,5 @@ async def context_preflight_endpoint(request: Request) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="request body must be a JSON object")
     try:
         return await context_preflight.build_context_preflight_response(payload)
-    except context_preflight.MalformedRequest as exc:
+    except (context_preflight.MalformedRequest, DecisionConfigurationError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

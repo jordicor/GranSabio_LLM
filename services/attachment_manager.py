@@ -771,6 +771,8 @@ class AttachmentManager:
         sha256 = hashlib.sha256()
         total_bytes = 0
         sample = bytearray()
+        size_limit = (self.settings.max_audio_size_bytes if resolved_mime.lower() in AUDIO_MIME_FORMATS
+                      else self.settings.max_size_bytes)
 
         try:
             with temp_handle as destination:
@@ -781,9 +783,9 @@ class AttachmentManager:
                         needed = self.settings.magic_sample_bytes - len(sample)
                         sample.extend(chunk[:needed])
                     total_bytes += len(chunk)
-                    if total_bytes > self.settings.max_size_bytes:
+                    if total_bytes > size_limit:
                         raise AttachmentTooLargeError(
-                            f"Attachment exceeds allowed size of {self.settings.max_size_bytes} bytes"
+                            f"Attachment exceeds allowed size of {size_limit} bytes"
                         )
                     destination.write(chunk)
                     sha256.update(chunk)

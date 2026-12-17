@@ -298,7 +298,7 @@ class RenderedCallBudget:
     reserved_output_tokens: int = 0
     thinking_budget_tokens: int = 0
     content_type_hint: str = "prose"
-    framing: str = "chat"  # chat | embedding — selects the framing overhead model
+    framing: str = "chat"  # chat | embedding | decision — selects framing and native counting
 
 
 @dataclass(frozen=True)
@@ -1137,6 +1137,7 @@ async def evaluate_call_admission(
 
     if (
         native_counter is not None
+        and budget.framing != "decision"
         and report.hard_input_limit is not None
         and report.safe_input_limit is not None
         and resolved_limits.confidence

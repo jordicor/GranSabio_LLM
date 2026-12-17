@@ -1632,6 +1632,9 @@ class DebugLogger:
         phase: Optional[str] = None,
         limit: Optional[int] = None,
         offset: int = 0,
+        trace_id: Optional[int] = None,
+        include_content: bool = True,
+        insertion_order: bool = False,
     ) -> List[Dict[str, Any]]:
         """Return the stored draft traces of a session, oldest attempt first.
 
@@ -1645,6 +1648,9 @@ class DebugLogger:
             if phase:
                 where_clause += " AND phase = ?"
                 params.append(phase)
+            if trace_id is not None:
+                where_clause += " AND id = ?"
+                params.append(trace_id)
 
             # SQLite has no bare OFFSET. A limit of -1 means "no ceiling", which
             # is what an offset without a limit asks for.
@@ -1653,14 +1659,16 @@ class DebugLogger:
                 page_clause = "LIMIT ? OFFSET ?"
                 params.extend([(-1 if self.backend == "sqlite" else None) if limit is None else limit, offset])
 
+            body_columns = "content, segments" if include_content else "NULL, NULL"
+            ordering = "id ASC" if insertion_order else "phase ASC, attempt ASC, model ASC, layer ASC"
             async with self._pool.execute(
                 f"""
                 SELECT session_id, phase, attempt, model, layer, project_id,
-                       subphase, iteration, content_status, content,
-                       content_chars, segments, created_at, updated_at
+                       subphase, iteration, content_status, {body_columns},
+                       content_chars, created_at, updated_at, id
                 FROM content_traces
                 {where_clause}
-                ORDER BY phase ASC, attempt ASC, model ASC, layer ASC
+                ORDER BY {ordering}
                 {page_clause}
                 """,
                 params,
@@ -1680,11 +1688,12 @@ class DebugLogger:
                         "subphase": row[6],
                         "iteration": row[7],
                         "content_status": row[8],
-                        "content": row[9].decode("utf-8") if self.backend == "postgresql" else row[9],
-                        "content_chars": row[10],
-                        "segments": _decode_trace_segments(row[11]),
+                        "content": (row[9].decode("utf-8") if self.backend == "postgresql" and row[9] is not None else row[9]),
+                        "content_chars": row[11],
+                        "segments": _decode_trace_segments(row[10]),
                         "created_at": row[12],
                         "updated_at": row[13],
+                        "id": row[14],
                     }
                 )
             return traces
@@ -1756,6 +1765,14 @@ class DebugLogger:
 
         return await self._run_guarded(_operation, default=[])
 
+    async def session_exists(self, session_id: str) -> bool:
+        """Check retained capture without reading its request and result bodies."""
+        async def _operation() -> bool:
+            async with self._pool.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)) as cursor:
+                return await cursor.fetchone() is not None
+
+        return await self._run_guarded(_operation, default=False)
+
     async def get_session_details(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve stored metadata for a session."""
         async def _operation() -> Optional[Dict[str, Any]]:
@@ -1796,18 +1813,29 @@ class DebugLogger:
         *,
         offset: int = 0,
         limit: int = 200,
+        event_order: Optional[int] = None,
+        event_type: Optional[str] = None,
+        include_payload: bool = True,
     ) -> List[Dict[str, Any]]:
         """Fetch chronological events for display."""
         async def _operation() -> List[Dict[str, Any]]:
+            conditions, parameters = ["session_id = ?"], [session_id]
+            if event_order is not None:
+                conditions.append("event_order = ?")
+                parameters.append(event_order)
+            if event_type is not None:
+                conditions.append("event_type = ?")
+                parameters.append(event_type)
+            payload_column = "payload_json" if include_payload else "NULL"
             async with self._pool.execute(
-                """
-                SELECT event_order, event_type, payload_json, created_at
+                f"""
+                SELECT event_order, event_type, {payload_column}, created_at
                 FROM session_events
-                WHERE session_id = ?
+                WHERE {' AND '.join(conditions)}
                 ORDER BY event_order ASC
                 LIMIT ? OFFSET ?
                 """,
-                (session_id, limit, offset),
+                (*parameters, limit, offset),
             ) as cursor:
                 rows = await cursor.fetchall()
 

@@ -93,13 +93,15 @@ def client_not_connected():
 # Initialization Tests
 # ==============================================================================
 
-async def test_system_one_sends_the_explicit_model(client, mock_response):
+@pytest.mark.parametrize("endpoint_id", [None, "gpu"])
+async def test_system_one_sends_the_explicit_model(client, mock_response, endpoint_id):
     mock_response.json.return_value = {"model": "jev-1.13.0", "answers": {"flag": {"noul": 0.9}}}
     client._session.request = AsyncMock(return_value=mock_response)
-    result = await client.evaluate_system_one("state", {"flag": {"type": "noul"}}, model="jev-latest")
+    result = await client.evaluate_system_one("state", {"flag": {"type": "noul"}}, model="jev-latest", endpoint_id=endpoint_id)
     assert result["answers"]["flag"]["noul"] == 0.9
     assert client._session.request.call_args.kwargs["json"]["model"] == "jev-latest"
     assert client._session.request.call_args.args[:2] == ("POST", "http://test-server:8000/systemone")
+    assert client._session.request.call_args.kwargs["json"].get("endpoint_id") == endpoint_id
 
 
 class TestAsyncClientInitialization:

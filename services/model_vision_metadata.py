@@ -5,18 +5,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Mapping
 
 import aiohttp
 
 OPENAI_DOCS_BASE = "https://developers.openai.com/api/docs/models"
-GEMINI_DOCS_BASE = "https://ai.google.dev/gemini-api/docs/models"
+GEMINI_DOCS_BASE = "https://aistudio.google.com/docs/models"
 
 _DOCS_HEADERS = {"Accept": "text/markdown", "Accept-Encoding": "gzip, deflate"}
 ModalityDeclaration = bool | dict[str, bool | None]
 _GEMINI_INPUT_TERMS = {
     "text": "text", "image": "image", "images": "image", "video": "video",
-    "videos": "video", "audio": "audio", "pdf": "pdf",
+    "videos": "video", "audio": "audio", "pdf": "pdf", "documents": "documents",
 }
 
 
@@ -61,12 +62,89 @@ def _gemini_inputs_include_image(cell: str, modality: str = "image") -> bool | N
     if not match:
         return None
     # Parenthetical limits such as "Audio (up to 1 hour)" qualify one input.
-    listed = re.sub(r"\([^()]*\)", " ", match[1])
+    listed = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", match[1])
+    listed = re.sub(r"\([^()]*\)", " ", listed)
     terms = [term.strip().lower() for term in re.split(r",|\band\b", listed)]
     terms = [term for term in terms if term]
     if not terms or any(term not in _GEMINI_INPUT_TERMS for term in terms):
         return None
     return modality in {_GEMINI_INPUT_TERMS[term] for term in terms}
+
+
+class _GeminiHTMLTables(HTMLParser):
+    """Collect property cells from the HTML tables embedded in Google's Markdown."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[dict[str, list[str]]] = []
+        self.depth = 0
+        self.nested = False
+        self.rows: dict[str, list[str]] = {}
+        self.cells: list[str] = []
+        self.cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "table":
+            self.depth += 1
+            if self.depth == 1:
+                self.rows, self.nested = {}, False
+            else:
+                self.nested = True
+        if self.depth != 1:
+            return
+        if tag == "tr":
+            self.cells = []
+        elif tag in {"th", "td"}:
+            self.cell = []
+        elif self.cell is not None:
+            self.cell.append({"code": "`", "strong": "**", "b": "**"}.get(tag, " "))
+
+    def handle_data(self, data: str) -> None:
+        if self.depth == 1 and self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.depth == 1:
+            if tag in {"th", "td"} and self.cell is not None:
+                self.cells.append(" ".join("".join(self.cell).split()))
+                self.cell = None
+            elif tag == "tr" and len(self.cells) == 2:
+                self.rows.setdefault(self.cells[0], []).append(self.cells[1])
+            elif tag == "table":
+                if not self.nested:
+                    self.tables.append(self.rows)
+                self.cell = None
+            elif self.cell is not None:
+                self.cell.append({"code": "`", "strong": "**", "b": "**"}.get(tag, " "))
+        if tag == "table" and self.depth:
+            self.depth -= 1
+
+
+def _gemini_model_tables(markdown: str) -> Iterable[dict[str, list[str]]]:
+    """Keep each model's property rows together across Google's table formats."""
+    for table in re.findall(r"(?:^\|.*\|[ \t]*(?:\n|\Z))+", markdown, re.MULTILINE):
+        rows: dict[str, list[str]] = {}
+        for line in table.splitlines():
+            row = re.fullmatch(r"\|\s*([^|]+?)\s*\|\s*(.*?)\s*\|\s*", line)
+            if row:
+                rows.setdefault(row[1], []).append(row[2])
+        yield rows
+
+    # AI Studio uses Markdoc tables. Each row has two list items separated
+    # from the next row by a horizontal rule. Strip layout tags, not cell text.
+    for table in re.findall(r"{%\s*table\b[^%]*%}(.*?){%\s*/table\s*%}", markdown, re.DOTALL):
+        rows = {}
+        for block in re.split(r"^[ \t]*---[ \t]*\r?$", table, flags=re.MULTILINE):
+            plain = re.sub(r"{%.*?%}", "", block, flags=re.DOTALL)
+            cells = re.split(r"^[ \t]*\*[ \t]+", plain, flags=re.MULTILINE)
+            if len(cells) == 3 and not cells[0].strip():
+                rows.setdefault(cells[1].strip(), []).append(" ".join(cells[2].split()))
+        yield rows
+
+    html_tables = _GeminiHTMLTables()
+    html_tables.feed(markdown)
+    html_tables.close()
+    yield from html_tables.tables
 
 
 def parse_gemini_model_vision(markdown: str, modality: str = "image") -> dict[str, bool]:
@@ -78,12 +156,7 @@ def parse_gemini_model_vision(markdown: str, modality: str = "image") -> dict[st
     """
     declarations: dict[str, bool] = {}
     conflicts: set[str] = set()
-    for table in re.findall(r"(?:^\|.*\|[ \t]*(?:\n|\Z))+", markdown, re.MULTILINE):
-        rows: dict[str, list[str]] = {}
-        for line in table.splitlines():
-            row = re.fullmatch(r"\|\s*([^|]+?)\s*\|\s*(.*?)\s*\|\s*", line)
-            if row:
-                rows.setdefault(row[1], []).append(row[2])
+    for rows in _gemini_model_tables(markdown):
         codes = rows.get("Model code", [])
         data_types = rows.get("Supported data types", [])
         if len(codes) != 1 or len(data_types) != 1:
@@ -168,7 +241,7 @@ async def fetch_openai_vision_metadata(
     """
     if not model_ids:
         return {}
-    index = await _read_markdown(session, OPENAI_DOCS_BASE + ".md")
+    index = await _read_markdown(session, OPENAI_DOCS_BASE + "/all.md")
     # These are machine-formatted documentation links. Prefixes only select
     # candidate pages; they NEVER establish that a model has vision.
     slugs = {
@@ -202,7 +275,7 @@ async def fetch_gemini_vision_metadata(
         return {}
     # Machine IDs from the provider API select the page; they never establish vision.
     urls = [
-        f"{GEMINI_DOCS_BASE}/{mid}.md.txt"
+        f"{GEMINI_DOCS_BASE}/{mid}.md"
         for mid in sorted(model_ids)
         if re.fullmatch(r"[a-zA-Z0-9._-]+", mid)
     ]

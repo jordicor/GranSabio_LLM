@@ -455,8 +455,14 @@ class CancellationRegistry:
             "provider_calls_closed": provider_calls_closed,
         }
 
-    async def seal_session_for_hard_cancel(self, session_id: str) -> Dict[str, Any]:
+    async def seal_session_for_hard_cancel(
+        self, session_id: str, *, precondition: Optional[Callable[[], Awaitable[None]]] = None
+    ) -> Dict[str, Any]:
         async with self._lock:
+            if precondition is not None:
+                # Only local session inspection belongs here. No remote calls
+                # may run while dispatch admission is locked.
+                await precondition()
             runtime = self._runtime(session_id)
             runtime.dispatch_sealed = True
             runtime.dispatch_sealed_event.set()

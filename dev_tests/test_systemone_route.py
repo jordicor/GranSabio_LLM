@@ -85,6 +85,20 @@ def test_systemone_missing_questions_is_400(client) -> None:
     service.evaluate_system_one.assert_not_called()
 
 
+def test_systemone_forwards_registered_endpoint(client) -> None:
+    http, service = client
+    response = http.post("/systemone", json={**_payload(), "endpoint_id": "gpu", "provider_options": {"allow_fallbacks": False}})
+    assert response.status_code == 200
+    assert service.evaluate_system_one.await_args.kwargs["endpoint_id"] == "gpu"
+    assert service.evaluate_system_one.await_args.kwargs["provider_options"] == {"allow_fallbacks": False}
+
+
+def test_systemone_rejects_bad_endpoint_before_dispatch(client) -> None:
+    http, service = client
+    assert http.post("/systemone", json={**_payload(), "endpoint_id": []}).status_code == 400
+    service.evaluate_system_one.assert_not_called()
+
+
 def test_systemone_invalid_questions_are_400(client) -> None:
     http, service = client
     response = http.post(

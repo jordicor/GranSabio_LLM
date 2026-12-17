@@ -37,9 +37,9 @@ from local_execution_policy import LocalExecutionPolicyError
 from model_aliasing import ModelAliasRegistry, PromptPart
 from models import ContentRequest, PreflightIssue, PreflightResult, WordCountAnalysis, shared_context_call_kwargs
 from request_timeouts import resolve_request_timeout
+from services.decision_client import is_decision_model
 from services.typesafe_client import (
     TypeSafeError,
-    is_typesafe_provider,
 )
 from shared_context import CacheablePrompt
 from usage_tracking import UsageTracker
@@ -895,7 +895,7 @@ def _word_count_analysis_from_length_nouls(
     return WordCountAnalysis(
         conflicting_layers=flagged,
         recommended_removals=validated_removals,
-        analysis_reason="Jev identified length/size QA layers",
+        analysis_reason="The decision evaluator identified length/size QA layers",
     )
 
 
@@ -945,6 +945,9 @@ async def _run_system_one_preflight(
         dispatch_call_id="preflight.validate",
         dispatch_route_ordinal=0,
         cancellation_token=cancellation_token,
+        **endpoint_id_call_kwargs(getattr(getattr(request, "_preflight_route", None), "endpoint_id", None)),
+        **({"provider_options": request._preflight_route.provider_options}
+           if getattr(getattr(request, "_preflight_route", None), "provider_options", None) else {}),
     )
     answers = evaluation.answers
     decision_answer = answers.get("decision") or {}
@@ -1099,7 +1102,7 @@ async def run_preflight_validation(
         image_info=image_info,
         model_alias_registry=model_alias_registry,
     )
-    if is_typesafe_provider(_preflight_catalog_provider(selected_model)):
+    if is_decision_model(selected_model):
         try:
             return await _run_system_one_preflight(
                 ai_service,

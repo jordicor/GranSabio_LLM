@@ -284,19 +284,19 @@ list replaces the default Host policy; it does not replace client-IP filtering.
 Arbitrary DNS names remain rejected even when their Origin matches their Host.
 
 Vision metadata is refreshed for native Anthropic, OpenAI and Google models
-during catalog sync. Anthropic supplies `capabilities.image_input.supported`;
-OpenAI's model-list API currently omits modalities, so sync reads the structured
-input modality fields and exact snapshot IDs in its official model
-documentation. The Gemini Models API also omits modalities, so sync reads each
-model page's "Model code" and "Supported data types" table rows (Markdown
-`.md.txt` pages); only the IDs in that code cell share the declaration.
+during catalog sync. Anthropic supplies `capabilities.image_input.supported`.
+OpenAI sync uses the [full model index](https://developers.openai.com/api/docs/models/all)
+and reads input modalities for the exact IDs and snapshots on each model page.
+Google sync reads the "Model code" and "Supported data types" rows in
+AI Studio HTML and Markdoc tables and older Markdown tables. Only the IDs in the code
+cell share the input declaration. Output formats never grant input support.
 Explicit declarations update both `capabilities` and
 `provider_capabilities.vision_input`, including their source and verification
-date. Missing, malformed or unavailable metadata preserves the last known value;
-new models without a declaration remain unverified rather than inheriting vision
-from a similar name. These metadata requests run only when refreshing the
-catalog, not during generation. Apply the selected updates to save them in the
-local, ignored `model_specs.json`.
+date. Missing, malformed or unavailable metadata preserves the last known value.
+New discoveries without a declaration remain unverified. When a discovery API
+omits rates, sync preserves prices for the exact model and leaves new rates
+unknown. These requests run only during catalog refresh. Apply the selected
+updates to save them in the local, ignored `model_specs.json`.
 
 Context admission prefers exact per-model limits from `model_limits.curated.json`
 or provider metadata cached by model sync. If a newly discovered direct-provider
@@ -778,8 +778,9 @@ Process images alongside text for multimodal content generation:
 ### Audio input
 
 Upload recordings through the existing attachments API and pass their references
-in `audios`. Audio-capable OpenRouter, native Gemini and OpenAI Chat Completions
-models can return text or structured JSON. `GET /models` and model details expose
+in `audios`. Audio-capable OpenRouter, native Gemini (including Neon), OpenAI
+Responses (Astra 6.3) and OpenAI Chat Completions models can return text or
+structured JSON. `GET /models` and model details expose
 `audio_input.support`, `transport_available`, `available` and `formats` so callers
 can select a compatible route before generation. Unknown support is rejected.
 
@@ -1230,26 +1231,34 @@ and reasoning-parameter retry reserves separately. Tool streaming settles raw
 usage before its parser or event callbacks and closes the transport on cancellation.
 All processes sharing this ledger share one ceiling.
 
-TypeSafe System One may share that same ledger through an explicit optional
-model and verified input tariff. These settings default to disabled:
+TypeSafe System One can share that ledger. List exact wire IDs separated by
+commas without spaces. All listed models must share the same verified input
+ceiling and conservative tariff. These settings default to disabled.
 
 ```env
-PROVIDER_BUDGET_TYPESAFE_MODEL=jev-latest
+PROVIDER_BUDGET_TYPESAFE_MODEL=jev-latest,jev-1.14.0,jev-1.16.0
 PROVIDER_BUDGET_TYPESAFE_INPUT_USD_PER_MILLION=0.042
-PROVIDER_BUDGET_TYPESAFE_MAX_INPUT_TOKENS=32768
+PROVIDER_BUDGET_TYPESAFE_MAX_INPUT_TOKENS=262144
 ```
 
-The [TypeSafe launch pricing](https://typesafe.ai/blog/introducing-system-one-models-and-jev)
-quotes USD 0.042 per million input tokens and free output (checked September 21,
-2026). No chat output allowance is reserved or sent to TypeSafe. Each typed
+The [TypeSafe model documentation](https://docs.typesafe.ai/models)
+quotes a standard USD 0.042 per million input tokens and free output, including long context.
+Jev 1.16 costs USD 0.021 through December 31, 2026 UTC. The example uses the standard
+rate so the ceiling remains valid after the discount expires.
+No chat output allowance is reserved or sent to TypeSafe. Each typed
 attempt reserves twice the entire input-window quote and settles from valid
 native input usage at the configured tariff, marked `conservative` rather than
-invoice cost. Failed or malformed attempts keep the full reservation; usage
-over the input ceiling halts further dispatch. The configured wire model is
+invoice cost. Failed or malformed attempts without valid usage keep the full reservation; usage
+over the input ceiling halts further dispatch. Each configured wire model is
 allowed only for standalone System One, semantic preflight and QA evaluation.
-Adding it to an existing ledger requires the documented offline
+Adding a model to an existing ledger requires the documented offline
 `transition_policy` operation, preserving the same path, cumulative ceiling and
 all prior attempts; changing environment variables alone fails closed.
+Native Google Decisions models can share that same ledger through
+`PROVIDER_BUDGET_GOOGLE_DECISION_MODEL`, `PROVIDER_BUDGET_GOOGLE_DECISION_INPUT_USD_PER_MILLION`,
+and `PROVIDER_BUDGET_GOOGLE_DECISION_MAX_INPUT_TOKENS`, and native OpenAI/Gemini
+models (including audio input) through `PROVIDER_BUDGET_NATIVE_MODELS_JSON`
+(see [Audio input](AUDIO_INPUT.md#models-and-formats)).
 
 Settlement uses complete raw [OpenRouter usage metadata](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
 before normalization or optional callbacks. Explicit non-BYOK usage counts the
@@ -1482,6 +1491,29 @@ configuration or `model_specs.json`.
 
 ### Default model roles and Jev preflight
 
+Preflight and QA also accept other hosted or local typed decision models
+registered with `decision_api` in your local `model_specs.json` catalog
+(`systemone` for TypeSafe, OpenRouter, Ollama and compatible local servers;
+`openai_decisions` for OpenAI; `google_decisions` for Google), with optional
+`endpoint_id` for registered local endpoints.
+Gemini Decision 2 can join a mixed QA jury as `google::gemini-decision-2`.
+Its native adapter uses the existing Google credential and a curated 262,144-token
+window. When the optional spend ledger is enabled, authorize it under the same cap
+with `PROVIDER_BUDGET_GOOGLE_DECISION_MODEL` (`gemini-decision-2`),
+`PROVIDER_BUDGET_GOOGLE_DECISION_INPUT_USD_PER_MILLION` (`0.10`), and
+`PROVIDER_BUDGET_GOOGLE_DECISION_MAX_INPUT_TOKENS` (`262144`).
+Existing Jev routes and defaults remain compatible.
+
+Jev 1.13, 1.14, 1.16 and `jev-latest` use a curated 262,144-token extended window.
+GranSabio automatically sends `TypeSafe-Danger-Zone-Long-Context: true` when
+the estimated request approaches either normal TypeSafe limit (32k per
+question or 64k per request). Context admission still counts the complete
+payload and applies its estimation margin; no evidence is truncated. Callers that
+want the model's full working window should send `context_fraction: 1.0` and omit
+`maximum_working_context_tokens` (or pass `null`) in `context_budget_policy`;
+existing bounded-ledger installations require an offline `transition_policy` when
+expanding authorized IDs or the input ceiling.
+
 The default routes in `llm_routing.default.json` use GPT-6 Luna with low
 reasoning for drafts and auxiliary work, GPT-6 Luna / Claude Sonnet 5 /
 Gemini 3.8 Flash for QA, and GPT-6 Sol with medium reasoning for arbitration
@@ -1512,8 +1544,8 @@ To override preflight or explicitly opt into Jev QA, use the request routing fie
 {
   "llm_routing": {
     "calls": {
-      "preflight.validate": {"model": "jev-latest"},
-      "qa.evaluate_layer": {"models": [{"model": "jev-latest"}]}
+      "preflight.validate": {"model": "typesafe::jev-1.16.0"},
+      "qa.evaluate_layer": {"models": [{"model": "typesafe::jev-1.14.0"}]}
     }
   }
 }
